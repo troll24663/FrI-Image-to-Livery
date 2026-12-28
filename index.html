@@ -199,7 +199,7 @@
     <div>
       <div class="kicker">FR Legends · Body livery maker</div>
       <h1>Picture in. <span>Livery code out.</span></h1>
-      <p class="sub">Drop any image and get a paste-ready Body code that redraws it with FR Legends' own shape set — rectangles, circles, triangles, rounded shapes, arcs, blades and more. The built-in preview is drawn from the finished code with the game's texture scaling, so what you see is what the game imports.</p>
+      <p class="sub">Drop any image and get a paste-ready Body code that redraws it with FR Legends' own shapes: smooth rotated ellipses, rotated rectangles and translucent layers fitted at sub-cell precision. The built-in preview is drawn from the finished code with the game's texture scaling, so what you see is what the game imports.</p>
     </div>
     <div class="privacy"><i></i> Runs offline in this tab · nothing is uploaded</div>
   </header>
@@ -228,7 +228,7 @@
       <div>
         <div class="label">Quality</div>
         <div class="qual" id="qual">
-          <button type="button" data-q="lite"><b>Lite</b><span>401 layers · ~24k pts</span><i>fast, blockier</i></button>
+          <button type="button" data-q="lite"><b>Lite</b><span>401 layers · ~24k pts</span><i>fast, lighter detail</i></button>
           <button type="button" data-q="standard"><b>Standard</b><span>751 layers · ~45k pts</span><i>good balance</i></button>
           <button type="button" data-q="hd" class="on"><b>HD</b><span>1299 layers · ~78k pts</span><i>sharpest detail</i></button>
         </div>
@@ -248,7 +248,7 @@
           </label>
           <label class="wide check"><input id="cropEdges" type="checkbox" checked><span>Crop edges <span class="subnote">hide empty strips around non-square pictures</span></span></label>
         </div>
-        <p class="hint"><b>Layers</b> overrides the Quality button — pick any total up to 1,300 (1 plate + up to 1,299 shapes). Clicking Lite / Standard / HD puts it back to 401 / 751 / 1299. <b>Detail grid</b> is the working resolution (long side, in cells); higher keeps finer lines and edges for the same layer count. <b>Shape effort</b> (10–200) is how hard each shape tries — more candidates, finer edge fitting and more rotated rectangles and ellipses, at the cost of time. <b>Crop edges</b> shrinks the white backing plate to the picture, so a non-square image doesn't get empty strips. <b>Seed</b> changes the random search; same seed = same code.</p>
+        <p class="hint"><b>Layers</b> overrides the Quality button — pick any total up to 1,300 (1 plate + up to 1,299 shapes). Clicking Lite / Standard / HD puts it back to 401 / 751 / 1299. <b>Detail grid</b> is the working resolution (long side, in cells); higher keeps finer lines and edges for the same layer count. <b>Shape effort</b> (10–200) is how hard each shape tries — more candidate ellipses and rotated rectangles, finer edge fitting and polish passes, at the cost of time. <b>Crop edges</b> shrinks the white backing plate to the picture, so a non-square image doesn't get empty strips. <b>Seed</b> changes the random search; same seed = same code.</p>
       </details>
 
       <div class="steps">
@@ -666,388 +666,216 @@ const FRL_CORE = (() => {
   }
 
   // -------------------------------------------------------------------------
-  // Search effort (Quality slider 10..200, default 50): candidate count,
-  // refined boxes per shape, edge-descent passes, seed boxes, variant top-K,
-  // and parametric (rotated rectangle / ellipse) candidates per shape.
+  // Search effort (Shape effort slider 10..200, default 50): random proposals
+  // per shape, how many blobs / thin strokes get polished, polish passes.
   // -------------------------------------------------------------------------
   function effortParams(opts) {
     const effort = clamp(opts.effort === undefined ? 50 : +opts.effort, 10, 200);
-    const candScale = opts.candScale !== undefined ? +opts.candScale : 0.55 + effort / 110;
+    const f = (effort - 10) / 190;
     return {
-      effort, candScale,
-      seeds: opts.seeds !== undefined ? Math.max(1, opts.seeds | 0) : Math.round(clamp(4 + effort * 0.24, 4, 48)),
-      passes: opts.passes !== undefined ? Math.max(1, opts.passes | 0) : Math.round(clamp(2 + effort / 50, 2, 8)),
-      probes: opts.probes !== undefined ? Math.max(1, opts.probes | 0) : (effort >= 121 ? 5 : effort >= 51 ? 3 : 2),
-      kbox: opts.kbox !== undefined ? Math.max(1, opts.kbox | 0) : Math.round(clamp(8 + effort * 0.16, 8, 32)),
-      strokes: opts.strokes !== undefined ? Math.max(0, opts.strokes | 0) : Math.round(clamp(1600 * candScale, 600, 9000)),
-      ellipses: opts.ellipses !== undefined ? Math.max(0, opts.ellipses | 0) : Math.round(clamp(1600 * candScale, 600, 9000)),
+      effort,
+      proposals: opts.proposals !== undefined ? Math.max(24, opts.proposals | 0) : Math.round(180 + 390 * Math.pow(f, 0.58)),
+      kb: opts.kb !== undefined ? Math.max(1, opts.kb | 0) : (effort < 30 ? 1 : 2),
+      ks: opts.ks !== undefined ? Math.max(1, opts.ks | 0) : (effort < 30 ? 3 : effort < 100 ? 4 : 5),
+      passes: opts.passes !== undefined ? Math.max(1, opts.passes | 0) : (effort < 30 ? 4 : effort < 120 ? 5 : 6),
     };
   }
 
-  function candCounts(scale) {
-    const nr = Math.max(64, Math.round(4200 * scale));
-    const ne = Math.max(64, Math.round(3600 * scale));
-    const nt = Math.max(32, Math.round(1300 * scale));
-    return { nr, ne, nt, N: nr + ne + nt };
-  }
-
-  // -------------------------------------------------------------------------
-  // Saliency weights: the objective is the weighted squared error
-  //   sum_i w[i] * |T[i] - C[i]|^2
-  // with w = 1 + wm * saturate(blurred gradient magnitude / D0). Busy areas
-  // (faces, line art, eyes, hands) get up to 1+wm times the importance of
-  // flat areas, so the shape budget goes to the details a viewer looks at.
-  // wm = 0 gives plain SSE.
-  // -------------------------------------------------------------------------
-  function makeSaliency(Tr, Tg, Tb, W, H, wm, R, D0) {
-    const n = W * H;
-    const w = new Float32Array(n);
-    if (!(wm > 0)) { w.fill(1); return w; }
-    const L = new Float32Array(n);
-    for (let i = 0; i < n; i++) L[i] = 0.299 * Tr[i] + 0.587 * Tg[i] + 0.114 * Tb[i];
-    let a = new Float32Array(n);
-    for (let y = 0; y < H; y++) {
-      const ym = y > 0 ? y - 1 : 0, yp = y < H - 1 ? y + 1 : H - 1;
-      for (let x = 0; x < W; x++) {
-        const xm = x > 0 ? x - 1 : 0, xp = x < W - 1 ? x + 1 : W - 1;
-        const gx = L[y * W + xp] - L[y * W + xm], gy = L[yp * W + x] - L[ym * W + x];
-        a[y * W + x] = Math.sqrt(gx * gx + gy * gy);
-      }
-    }
-    const win = 2 * R + 1;
+  // Two box-blur passes (radius R, clamped edges) on a W*H raster.
+  function boxBlur2(src, W, H, R) {
+    let a = src;
     for (let pass = 0; pass < 2; pass++) {
-      const t = new Float32Array(n), b = new Float32Array(n);
+      const tmp = new Float32Array(W * H), out = new Float32Array(W * H);
       for (let y = 0; y < H; y++) {
         const ro = y * W;
         let s = 0;
         for (let x = -R; x <= R; x++) { const xx = x < 0 ? 0 : x >= W ? W - 1 : x; s += a[ro + xx]; }
         for (let x = 0; x < W; x++) {
-          t[ro + x] = s;
+          tmp[ro + x] = s;
           const xa = x + R + 1 >= W ? W - 1 : x + R + 1, xr = x - R < 0 ? 0 : x - R;
           s += a[ro + xa] - a[ro + xr];
         }
       }
       for (let x = 0; x < W; x++) {
         let s = 0;
-        for (let y = -R; y <= R; y++) { const yy = y < 0 ? 0 : y >= H ? H - 1 : y; s += t[yy * W + x]; }
+        for (let y = -R; y <= R; y++) { const yy = y < 0 ? 0 : y >= H ? H - 1 : y; s += tmp[yy * W + x]; }
         for (let y = 0; y < H; y++) {
-          b[y * W + x] = s;
+          out[y * W + x] = s;
           const ya = y + R + 1 >= H ? H - 1 : y + R + 1, yr = y - R < 0 ? 0 : y - R;
-          s += t[ya * W + x] - t[yr * W + x];
+          s += tmp[ya * W + x] - tmp[yr * W + x];
         }
       }
-      a = b;
+      a = out;
     }
-    const norm = 1 / (win * win * D0);
-    for (let i = 0; i < n; i++) {
-      let v = a[i] * norm;
-      if (v > 1) v = 1;
-      w[i] = 1 + wm * v;
-    }
-    return w;
+    return a;
   }
 
-  // Static weighted prefix sums of the target: prefW = sum(w),
-  // prefWTr = sum(w * Tr), ... and the matching row prefixes.
-  function wPrefAll(w, Tr, Tg, Tb, W, H, out) {
-    const S = W + 1;
-    const pw = out.prefW, p0 = out.prefWTr, p1 = out.prefWTg, p2 = out.prefWTb;
-    const r0 = out.rowWTr, r1 = out.rowWTg, r2 = out.rowWTb, rw = out.rowW;
-    pw.fill(0); p0.fill(0);
-    if (p1) p1.fill(0); if (p2) p2.fill(0);
+  // Saliency weights, edge-tangent directions and the exterior white mask.
+  //   w[i] = (1 + wm * blur(gradient) / D0) * (exterior ? bgBoost : 1)
+  // Busy areas (faces, line art, eyes, hands) get more weight than flat ones,
+  // and the plain white background around the picture gets more so shapes
+  // stay off the empty strips. dirX/dirY is the local edge tangent and coh the
+  // structure-tensor coherence (0 flat/corner .. 1 line), used to orient strokes.
+  function analyseTarget(Tr, Tg, Tb, W, H, opts) {
+    const n = W * H, R = 2, win = 2 * R + 1;
+    const wm = opts.wm === undefined ? 8 : +opts.wm;
+    const D0 = opts.wmD0 === undefined ? 14 : +opts.wmD0;
+    const bgThr = opts.bgThr === undefined ? 246 : +opts.bgThr;
+    const bgBoost = opts.bgBoost === undefined ? 10 : +opts.bgBoost;
+    const L = new Float32Array(n);
+    for (let i = 0; i < n; i++) L[i] = 0.299 * Tr[i] + 0.587 * Tg[i] + 0.114 * Tb[i];
+    const gmag = new Float32Array(n), sx = new Float32Array(n), sy = new Float32Array(n);
     for (let y = 0; y < H; y++) {
-      const up = y * S, cur = (y + 1) * S, ro = y * W, rp = y * S;
-      let sw = 0, s0 = 0, s1 = 0, s2 = 0;
+      const ym = y > 0 ? y - 1 : 0, yp = y < H - 1 ? y + 1 : H - 1;
       for (let x = 0; x < W; x++) {
-        const i = ro + x, wi = w[i];
-        sw += wi; s0 += wi * Tr[i];
-        rw[rp + x + 1] = sw;
-        r0[rp + x + 1] = s0;
-        pw[cur + x + 1] = pw[up + x + 1] + sw;
-        p0[cur + x + 1] = p0[up + x + 1] + s0;
-        if (p1) {
-          s1 += wi * Tg[i]; s2 += wi * Tb[i];
-          r1[rp + x + 1] = s1; r2[rp + x + 1] = s2;
-          p1[cur + x + 1] = p1[up + x + 1] + s1;
-          p2[cur + x + 1] = p2[up + x + 1] + s2;
-        }
+        const xm = x > 0 ? x - 1 : 0, xp = x < W - 1 ? x + 1 : W - 1;
+        const i = y * W + x;
+        const dgx = L[y * W + xp] - L[y * W + xm], dgy = L[yp * W + x] - L[ym * W + x];
+        gmag[i] = Math.sqrt(dgx * dgx + dgy * dgy);
+        // Sobel gradients for the structure tensor
+        sx[i] = (L[ym * W + xp] + 2 * L[y * W + xp] + L[yp * W + xp]) - (L[ym * W + xm] + 2 * L[y * W + xm] + L[yp * W + xm]);
+        sy[i] = (L[yp * W + xm] + 2 * L[yp * W + x] + L[yp * W + xp]) - (L[ym * W + xm] + 2 * L[ym * W + x] + L[ym * W + xp]);
       }
     }
-  }
-
-  // -------------------------------------------------------------------------
-  // Parametric geometry candidates (rotated rectangles = strokes/slabs and
-  // rotated ellipses). Stored in flat typed arrays; evaluated analytically.
-  // type 0 = rotated rectangle (half-length a along angle, half-thickness b)
-  // type 1 = rotated ellipse (semi-axes a, b)
-  // Every candidate is kept fully inside the grid: the game does not clip a
-  // decal at the plate edge, so a shape poking out of the picture would paint
-  // the car itself.
-  // -------------------------------------------------------------------------
-  function makeGeoBuf(n) {
-    return {
-      n: 0, cap: n,
-      type: new Uint8Array(n), cx: new Float64Array(n), cy: new Float64Array(n),
-      a: new Float64Array(n), b: new Float64Array(n), cs: new Float64Array(n), sn: new Float64Array(n),
-      x0: new Int32Array(n), y0: new Int32Array(n), x1: new Int32Array(n), y1: new Int32Array(n),
-    };
-  }
-
-  function geoAdd(G, type, cx, cy, a, b, cs, sn, W, H) {
-    if (a < 0.35 || b < 0.35) return;
-    const ac = Math.abs(cs), as = Math.abs(sn);
-    let wx, wy;
-    if (type === 0) { wx = a * ac + b * as; wy = a * as + b * ac; }
-    else { wx = Math.sqrt(a * a * ac * ac + b * b * as * as); wy = Math.sqrt(a * a * as * as + b * b * ac * ac); }
-    if (2 * wx > W) { const k = W / (2 * wx); a *= k; b *= k; wx = W / 2; wy *= k; }
-    if (2 * wy > H) { const k = H / (2 * wy); a *= k; b *= k; wy = H / 2; wx *= k; }
-    if (cx < wx) cx = wx; else if (cx > W - wx) cx = W - wx;
-    if (cy < wy) cy = wy; else if (cy > H - wy) cy = H - wy;
-    const x0 = Math.max(0, Math.ceil(cx - wx - 0.5)), x1 = Math.min(W, Math.ceil(cx + wx - 0.5));
-    const y0 = Math.max(0, Math.ceil(cy - wy - 0.5)), y1 = Math.min(H, Math.ceil(cy + wy - 0.5));
-    if (x1 <= x0 || y1 <= y0) return;
-    if (G.n >= G.cap) return;
-    const j = G.n++;
-    G.type[j] = type; G.cx[j] = cx; G.cy[j] = cy; G.a[j] = a; G.b[j] = b; G.cs[j] = cs; G.sn[j] = sn;
-    G.x0[j] = x0; G.y0[j] = y0; G.x1[j] = x1; G.y1[j] = y1;
-  }
-
-  // Fill the geometry buffer: ns stroke/slab candidates (anchored at top
-  // error cells), ne ellipse candidates (anchored at errors + some random).
-  function fillGeo(rng, W, H, sched, top, G, ns, ne) {
-    G.n = 0;
-    const tlen = top.length, maxS = sched * 1.7 + 3;
-    for (let j = 0; j < ns; j++) {
-      const anchor = top[Math.floor(rng() * tlen)];
-      const ay = Math.floor(anchor / W), ax = anchor - ay * W;
-      const cx = ax + 0.5 + (rng() - 0.5) * 1.5, cy = ay + 0.5 + (rng() - 0.5) * 1.5;
-      const mode = rng();
-      let L, t;
-      if (mode < 0.45) {            // thin line, detail scale
-        L = 2 + rng() * (4 + sched * 0.35);
-        t = 0.55 + rng() * rng() * 1.6;
-      } else if (mode < 0.75) {     // long thin line
-        L = 3 + rng() * Math.min(maxS, Math.max(6, sched * 1.5));
-        t = 0.6 + rng() * rng() * 2.2;
-      } else if (mode < 0.93) {     // medium slab
-        L = 2 + rng() * Math.min(maxS, 6 + sched * 0.8);
-        t = 1 + rng() * Math.min(14, Math.max(1.5, sched * 0.3));
-      } else {                      // big slab
-        L = 4 + rng() * maxS;
-        t = 2 + rng() * Math.min(40, 4 + sched * 0.6);
+    // exterior: near-white cells connected to the border
+    const ext = new Uint8Array(n);
+    if (bgBoost > 1) {
+      const stack = [];
+      const isBg = (i) => Tr[i] >= bgThr && Tg[i] >= bgThr && Tb[i] >= bgThr;
+      const push = (i) => { if (!ext[i] && isBg(i)) { ext[i] = 1; stack.push(i); } };
+      for (let x = 0; x < W; x++) { push(x); push((H - 1) * W + x); }
+      for (let y = 0; y < H; y++) { push(y * W); push(y * W + W - 1); }
+      while (stack.length) {
+        const i = stack.pop(), y = (i / W) | 0, x = i - y * W;
+        if (x > 0) push(i - 1);
+        if (x < W - 1) push(i + 1);
+        if (y > 0) push(i - W);
+        if (y < H - 1) push(i + W);
       }
-      if (t > L) { const q = L; L = t; t = q; }
-      const ang = rng() * Math.PI;
-      geoAdd(G, 0, cx, cy, L * 0.5, t * 0.5, Math.cos(ang), Math.sin(ang), W, H);
     }
-    for (let j = 0; j < ne; j++) {
-      let cx, cy;
-      if (rng() < 0.78) {
-        const anchor = top[Math.floor(rng() * tlen)];
-        const ay = Math.floor(anchor / W), ax = anchor - ay * W;
-        cx = ax + 0.5 + (rng() - 0.5) * 3; cy = ay + 0.5 + (rng() - 0.5) * 3;
-      } else {
-        cx = rng() * W; cy = rng() * H;
-      }
-      const mode = rng();
-      let a, b;
-      if (mode < 0.42) {            // rounded blob
-        a = 1.2 + rng() * rng() * Math.min(18, 4 + sched * 0.35);
-        b = a * (0.55 + 0.45 * rng());
-      } else if (mode < 0.72) {     // elongated ellipse
-        a = 2.5 + rng() * Math.min(maxS, 6 + sched * 0.9);
-        b = a * (0.12 + 0.55 * rng());
-      } else if (mode < 0.92) {     // small detail blob
-        a = 0.7 + rng() * 3.5;
-        b = 0.7 + rng() * 3.5;
-      } else {                      // big region ellipse
-        a = 4 + rng() * Math.min(maxS, 8 + sched * 1.1);
-        b = a * (0.4 + 0.6 * rng());
-      }
-      const ang = rng() * Math.PI;
-      geoAdd(G, 1, cx, cy, a, b, Math.cos(ang), Math.sin(ang), W, H);
+    const w = new Float32Array(n);
+    if (wm > 0) {
+      const bl = boxBlur2(gmag, W, H, R);
+      const norm = 1 / (win * win * D0);
+      for (let i = 0; i < n; i++) { const v = bl[i] * norm; w[i] = 1 + wm * (v > 1 ? 1 : v); }
+    } else w.fill(1);
+    if (bgBoost > 1) for (let i = 0; i < n; i++) if (ext[i]) w[i] *= bgBoost;
+    // structure tensor (orientation only; scale is irrelevant below)
+    const Jxx = boxBlur2(Float32Array.from(sx, (v) => v * v), W, H, R);
+    const Jxy = boxBlur2(Float32Array.from(sx, (v, i) => v * sy[i]), W, H, R);
+    const Jyy = boxBlur2(Float32Array.from(sy, (v) => v * v), W, H, R);
+    const dirX = new Float32Array(n), dirY = new Float32Array(n), coh = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const a = Jxx[i], b = Jxy[i], c = Jyy[i], tr2 = a + c;
+      if (tr2 <= 1e-6) { dirX[i] = 1; coh[i] = 0; continue; }
+      const ang = 0.5 * Math.atan2(2 * b, a - c) + Math.PI / 2; // tangent of the edge
+      dirX[i] = Math.cos(ang); dirY[i] = Math.sin(ang);
+      coh[i] = Math.sqrt((a - c) * (a - c) + 4 * b * b) / tr2;
     }
-    return G.n;
+    return { w, dirX, dirY, coh, ext };
   }
 
   // -------------------------------------------------------------------------
-  // B/W painter (v5): saliency-weighted greedy search. Plain rectangle
-  // candidates from integral images, edge refinement on the best boxes,
-  // decal texture variants, plus analytic rotated rectangles and ellipses.
-  // target: Float32Array(W*H) grey 0..255; canvas starts white.
-  // opts: {shapes, seed, binary, rectOnly, effort, kbox, noGeo, noVar, wm}
+  // The painter engine (shared by colour and B/W).
+  //
+  // Every shape is a rotated rectangle (kind 0002) or an ellipse (kind 0003),
+  // fitted continuously and only then snapped to the 16-bit fields the livery
+  // code carries. Greedy loop per shape:
+  //   1. sample M random candidates anchored on high-error cells: "blobs"
+  //      (rounded shapes, size log-uniform up to a shrinking schedule) and
+  //      "strokes" (long and thin, often aligned with the edge tangent);
+  //   2. pattern-search polish the best blobs and strokes (centre, half-axes,
+  //      angle), then try the other primitive on the winner's geometry;
+  //   3. snap to the code lattice, pick the best colour (and, late in the run,
+  //      a translucent glaze alpha) and paint it into the running canvas.
+  // The search works on prefix sums of the weighted error, so scoring any
+  // rectangle or ellipse costs a few lookups per row instead of per pixel.
   // -------------------------------------------------------------------------
-  function* paintGray(target, W, H, opts = {}) {
-    const nShapes = opts.shapes | 0;
-    const schPow = opts.pow === undefined ? 1.25 : +opts.pow;
+  function* paintCore(Tr, Tg, Tb, W, H, opts, gray) {
+    const nShapes = Math.max(0, opts.shapes | 0);
+    if (nShapes <= 0) return;
+    const binary = gray && opts.binary === true;
     const rng = makeRng(opts.seed === undefined ? 7 : opts.seed);
-    const binary = opts.binary !== false;
-    const rectOnly = !!opts.rectOnly;
-    const noGeo = !!opts.noGeo || rectOnly, noVar = !!opts.noVar || rectOnly;
     const EP = effortParams(opts);
-    const SEEDS = EP.seeds, PASSES = EP.passes, PROBES = EP.probes;
-    const K = Math.min(EP.kbox, SEEDS), N = candCounts(EP.candScale).N;
-    const n = W * H;
-    const T = new Float32Array(n);
-    for (let i = 0; i < n; i++) T[i] = binary ? (target[i] < 128 ? 0 : 255) : clamp(Math.round(target[i]), 0, 255);
-    const maxSide = Math.max(W, H);
-    const wm = opts.wm === undefined ? 4 : +opts.wm;
-    const wmR = opts.wmR !== undefined ? Math.max(1, opts.wmR | 0) : Math.max(2, Math.round(maxSide / 100));
-    const wmD0 = opts.wmD0 === undefined ? 16 : +opts.wmD0;
-    const w = makeSaliency(T, T, T, W, H, wm, wmR, wmD0);
-    const C = new Float32Array(n);
-    C.fill(255);
-    const S = W + 1, PS = S * (H + 1), RH = S * H;
-    const prefW = new Float64Array(PS), prefWTr = new Float64Array(PS);
-    const prefWC2 = new Float64Array(PS), prefWTC = new Float64Array(PS);
-    const rowW = new Float64Array(RH), rowWTr = new Float64Array(RH), rowWC2 = new Float64Array(RH), rowWTC = new Float64Array(RH);
-    wPrefAll(w, T, null, null, W, H, { prefW, prefWTr, prefWTg: null, prefWTb: null, rowW, rowWTr, rowWTg: null, rowWTb: null });
-    // Initial canvas is white.
-    {
-      let rc2 = 0, rtc = 0;
-      for (let y = 0; y < H; y++) {
-        const rp = y * S, po = (y + 1) * S, up = y * S;
-        rowWC2[rp] = 0; rowWTC[rp] = 0;
-        for (let x = 0; x < W; x++) {
-          const i = y * W + x, wi = w[i];
-          rc2 += wi * 65025; rtc += wi * 255 * T[i];
-          rowWC2[rp + x + 1] = rc2; rowWTC[rp + x + 1] = rtc;
-          prefWC2[po + x + 1] = prefWC2[up + x + 1] + rc2; prefWTC[po + x + 1] = prefWTC[up + x + 1] + rtc;
-        }
+    const M = EP.proposals, KB = EP.kb, KS = EP.ks, PASSES = EP.passes;
+    const n = W * H, maxSide = Math.max(W, H);
+    const S = W + 1, NP = S * H;
+    const unit = (opts.box === undefined ? 1920 : +opts.box) / maxSide;
+
+    // search parameters
+    const wm = opts.wm === undefined ? 8 : +opts.wm;
+    const pStroke = opts.pStroke === undefined ? 0.5 : +opts.pStroke;
+    const strokeMax = opts.strokeMax === undefined ? maxSide * 0.232 : +opts.strokeMax;
+    const strokeThickMax = opts.strokeThickMax === undefined ? Math.max(2, maxSide / 160) : +opts.strokeThickMax;
+    const ellProb = opts.ellProb === undefined ? 0.6 : +opts.ellProb;
+    const schPow = opts.schPow === undefined ? 2.4 : +opts.schPow;
+    const sminFloor = opts.sminFloor === undefined ? Math.max(3, maxSide / 93) : +opts.sminFloor;
+    const glazeCap = opts.glazeCap === undefined ? maxSide * 0.05 : +opts.glazeCap;
+    const alphaLevels = opts.alphas !== undefined ? opts.alphas : [0.6, 0.45, 0.32];
+    const alphaProb = opts.alphaProb === undefined ? 0.6 : +opts.alphaProb;
+    // The first opaqueN shapes are fully opaque; after that a share of the
+    // candidates are translucent glazes (soft edges, colour blending, blushes).
+    const opaqueN = opts.opaqueN !== undefined ? +opts.opaqueN : Math.round(nShapes * 0.17);
+    const aspectMin = 0.14, sizeBias = 0.62, strokeBias = 0.7;
+    const S0 = maxSide * 1.02;
+
+    const AT = analyseTarget(Tr, Tg, Tb, W, H, opts);
+    const w = AT.w, dirX = AT.dirX, dirY = AT.dirY, coh = AT.coh;
+
+    // ---- prefix sums -------------------------------------------------------
+    // static: w, w*T, w*T^2, exterior weights
+    // dynamic (rebuilt for the rows a shape touched): w*C, w*C^2, w*T*C
+    const PW = new Float64Array(NP), PTr = new Float64Array(NP), PTg = new Float64Array(NP), PTb = new Float64Array(NP), PT2 = new Float64Array(NP);
+    const PExt = new Float64Array(NP);
+    for (let y = 0; y < H; y++) {
+      const ro = y * W, po = y * S;
+      let sw = 0, sr = 0, sg = 0, sb = 0, s2 = 0, sx = 0;
+      for (let x = 0; x < W; x++) {
+        const i = ro + x, wi = w[i], r = Tr[i], g = Tg[i], b = Tb[i];
+        sw += wi; sr += wi * r; sg += wi * g; sb += wi * b; s2 += wi * (r * r + g * g + b * b);
+        if (AT.ext[i]) sx += wi;
+        PW[po + x + 1] = sw; PTr[po + x + 1] = sr; PTg[po + x + 1] = sg; PTb[po + x + 1] = sb; PT2[po + x + 1] = s2;
+        PExt[po + x + 1] = sx;
       }
     }
-
-    const acc2 = new Float64Array(S), accTC = new Float64Array(S);
-    function updateState(y0, y1, c0) {
-      const k0 = c0 + 1;
-      for (let k = k0; k <= W; k++) { acc2[k] = 0; accTC[k] = 0; }
+    const Cr = new Float32Array(n), Cg = new Float32Array(n), Cb = new Float32Array(n);
+    Cr.fill(255); Cg.fill(255); Cb.fill(255);
+    const PCr = new Float64Array(NP), PCg = new Float64Array(NP), PCb = new Float64Array(NP), PC2 = new Float64Array(NP);
+    const PTCr = new Float64Array(NP), PTCg = new Float64Array(NP), PTCb = new Float64Array(NP);
+    const rowE = new Float64Array(H);
+    let Etot = 0;
+    function refreshRows(y0, y1) {
       for (let y = y0; y < y1; y++) {
-        const so = y * W, rp = y * S, po = (y + 1) * S;
-        let r2 = rowWC2[rp + c0], rtc = rowWTC[rp + c0];
-        for (let x = c0; x < W; x++) {
-          const i = so + x, c = C[i], wi = w[i];
-          r2 += wi * c * c; rtc += wi * T[i] * c;
-          const k = x + 1;
-          const d2 = r2 - rowWC2[rp + k];
-          if (d2 !== 0) { acc2[k] += d2; rowWC2[rp + k] = r2; }
-          const dtc = rtc - rowWTC[rp + k];
-          if (dtc !== 0) { accTC[k] += dtc; rowWTC[rp + k] = rtc; }
-          prefWC2[po + k] += acc2[k];
-          prefWTC[po + k] += accTC[k];
+        const ro = y * W, po = y * S;
+        let scr = 0, scg = 0, scb = 0, sc2 = 0, stcr = 0, stcg = 0, stcb = 0, e = 0;
+        PCr[po] = 0; PCg[po] = 0; PCb[po] = 0; PC2[po] = 0; PTCr[po] = 0; PTCg[po] = 0; PTCb[po] = 0;
+        for (let x = 0; x < W; x++) {
+          const i = ro + x, wi = w[i], cr = Cr[i], cg = Cg[i], cb = Cb[i], r = Tr[i], g = Tg[i], b = Tb[i];
+          scr += wi * cr; scg += wi * cg; scb += wi * cb; sc2 += wi * (cr * cr + cg * cg + cb * cb);
+          stcr += wi * r * cr; stcg += wi * g * cg; stcb += wi * b * cb;
+          const dr = r - cr, dg = g - cg, db = b - cb; e += wi * (dr * dr + dg * dg + db * db);
+          PCr[po + x + 1] = scr; PCg[po + x + 1] = scg; PCb[po + x + 1] = scb; PC2[po + x + 1] = sc2;
+          PTCr[po + x + 1] = stcr; PTCg[po + x + 1] = stcg; PTCb[po + x + 1] = stcb;
         }
-      }
-      for (let y = y1; y < H; y++) {
-        const po = (y + 1) * S;
-        for (let k = k0; k <= W; k++) { prefWC2[po + k] += acc2[k]; prefWTC[po + k] += accTC[k]; }
+        rowE[y] = e;
       }
     }
+    refreshRows(0, H);
+    for (let y = 0; y < H; y++) Etot += rowE[y];
 
-    const RC = { col: 0 };
-    function rectGain(x0, y0, x1, y1) {
-      const i11 = y1 * S + x1, i01 = y0 * S + x1, i10 = y1 * S + x0, i00 = y0 * S + x0;
-      const sw = prefW[i11] - prefW[i01] - prefW[i10] + prefW[i00];
-      if (sw <= 0) { RC.col = 0; return 0; }
-      const sT = prefWTr[i11] - prefWTr[i01] - prefWTr[i10] + prefWTr[i00];
-      const sC2 = prefWC2[i11] - prefWC2[i01] - prefWC2[i10] + prefWC2[i00];
-      const sTC = prefWTC[i11] - prefWTC[i01] - prefWTC[i10] + prefWTC[i00];
-      let col;
-      if (binary) col = sT < 128 * sw ? 0 : 255;
-      else { col = Math.round(sT / sw); if (col < 0) col = 0; else if (col > 255) col = 255; }
-      RC.col = col;
-      return 2 * sTC - sC2 - 2 * col * sT + sw * col * col;
-    }
-
-    function refineBox(bx) {
-      let x0 = bx[0], y0 = bx[1], x1 = bx[2], y1 = bx[3];
-      let best = rectGain(x0, y0, x1, y1), bcol = RC.col;
-      for (let ps = 0; ps < PASSES; ps++) {
-        let improved = false;
-        for (let e = 0; e < 4; e++) {
-          const span = e < 2 ? x1 - x0 : y1 - y0;
-          if (span < 3) continue;
-          const cur = e === 0 ? x0 : e === 1 ? x1 : e === 2 ? y0 : y1;
-          let bv = cur, bg = best, bc = bcol;
-          const lo = e === 0 ? 0 : e === 1 ? x0 + 2 : e === 2 ? 0 : y0 + 2;
-          const hi = e === 0 ? x1 - 2 : e === 1 ? W : e === 2 ? y1 - 2 : H;
-          const step = Math.max(1, Math.trunc((hi - lo) / (PROBES + 1)));
-          for (let p = 1; p <= PROBES; p++) {
-            const v = Math.min(hi, lo + p * step);
-            let g;
-            if (e === 0) g = rectGain(v, y0, x1, y1);
-            else if (e === 1) g = rectGain(x0, y0, v, y1);
-            else if (e === 2) g = rectGain(x0, v, x1, y1);
-            else g = rectGain(x0, y0, x1, v);
-            if (g < bg - 1e-7) { bg = g; bv = v; bc = RC.col; improved = true; }
-          }
-          if (bv !== cur) {
-            if (e === 0) x0 = bv; else if (e === 1) x1 = bv; else if (e === 2) y0 = bv; else y1 = bv;
-            best = bg; bcol = bc;
-          }
-        }
-        if (!improved) break;
-      }
-      bx[0] = x0; bx[1] = y0; bx[2] = x1; bx[3] = y1;
-      RC.col = bcol;
-      return best;
-    }
-
-    const maxVar = VARIANTS.length;
-    const X0 = new Int32Array(N), Y0 = new Int32Array(N), X1 = new Int32Array(N), Y1 = new Int32Array(N);
-    const SBX = new Int32Array(SEEDS), SBY = new Int32Array(SEEDS), SBW = new Int32Array(SEEDS), SBH = new Int32Array(SEEDS);
-    const SBG = new Float64Array(SEEDS);
-    const RBX = new Int32Array(K), RBY = new Int32Array(K), RBW = new Int32Array(K), RBH = new Int32Array(K);
-    const RBG = new Float64Array(K), RBC = new Float64Array(K);
-    const box = new Int32Array(4);
-    const out = { col: 0 };
-    const G = noGeo ? null : makeGeoBuf(EP.strokes + EP.ellipses + 8);
-
-    function scoreVar(v, bx, by, bw, bh) {
-      const invH = NR / bh, spanW = bw, rs = v.rowStart, sp = v.spans;
-      let sw = 0, sT = 0, sC2 = 0, sTC = 0;
-      for (let y = by; y < by + bh; y++) {
-        let r = ((y + 0.5 - by) * invH) | 0;
-        if (r < 0) r = 0; else if (r >= NR) r = NR - 1;
-        const a = rs[r], b = rs[r + 1];
-        if (a === b) continue;
-        const ro = y * S;
-        for (let k = a; k < b; k++) {
-          const xa = bx + sp[k * 2] * spanW, xb = bx + sp[k * 2 + 1] * spanW;
-          let x0 = Math.ceil(xa - 0.5), x1 = Math.ceil(xb - 0.5);
-          if (x0 < bx) x0 = bx; if (x1 > bx + bw) x1 = bx + bw;
-          if (x1 <= x0) continue;
-          sw += rowW[ro + x1] - rowW[ro + x0];
-          sT += rowWTr[ro + x1] - rowWTr[ro + x0];
-          sC2 += rowWC2[ro + x1] - rowWC2[ro + x0];
-          sTC += rowWTC[ro + x1] - rowWTC[ro + x0];
-        }
-      }
-      if (sw <= 0) return 0;
-      let col;
-      if (binary) col = sT < 128 * sw ? 0 : 255;
-      else { col = Math.round(sT / sw); if (col < 0) col = 0; else if (col > 255) col = 255; }
-      out.col = col;
-      return 2 * sTC - sC2 - 2 * col * sT + sw * col * col;
-    }
-    function applyVar(v, bx, by, bw, bh, col) {
-      const invH = NR / bh, spanW = bw, rs = v.rowStart, sp = v.spans;
-      for (let y = by; y < by + bh; y++) {
-        let r = ((y + 0.5 - by) * invH) | 0;
-        if (r < 0) r = 0; else if (r >= NR) r = NR - 1;
-        const a = rs[r], b = rs[r + 1], ro = y * W;
-        if (a === b) continue;
-        for (let k = a; k < b; k++) {
-          const xa = bx + sp[k * 2] * spanW, xb = bx + sp[k * 2 + 1] * spanW;
-          let x0 = Math.ceil(xa - 0.5), x1 = Math.ceil(xb - 0.5);
-          if (x0 < bx) x0 = bx; if (x1 > bx + bw) x1 = bx + bw;
-          if (x1 > x0) C.fill(col, ro + x0, ro + x1);
-        }
-      }
-    }
-
-    function geoRowsGray(j) {
-      const type = G.type[j], cx = G.cx[j], cy = G.cy[j], a = G.a[j], b = G.b[j], cs = G.cs[j], sn = G.sn[j];
-      const y0 = G.y0[j], y1 = G.y1[j];
-      let sw = 0, sT = 0, sC2 = 0, sTC = 0;
+    // ---- region evaluator --------------------------------------------------
+    // gain = drop in weighted squared error if the shape is painted with
+    // colour g and opacity al: C' = (1 - al) * C + al * g. Without a fixed
+    // colour the best g is the weighted mean of (T - (1 - al) * C) / al.
+    const out = { gr: 0, gg: 0, gb: 0 };
+    function evalShape(type, cx, cy, a, b, cs, sn, al, fixR, fixG, fixB) {
+      const ac = cs < 0 ? -cs : cs, as = sn < 0 ? -sn : sn;
+      let wx, wy;
+      if (type === 0) { wx = a * ac + b * as; wy = a * as + b * ac; }
+      else { wx = Math.sqrt(a * a * ac * ac + b * b * as * as); wy = Math.sqrt(a * a * as * as + b * b * ac * ac); }
+      if (cx - wx < -1e-9 || cx + wx > W + 1e-9 || cy - wy < -1e-9 || cy + wy > H + 1e-9) return 0;
+      const y0 = Math.max(0, Math.ceil(cy - wy - 0.5)), y1 = Math.min(H, Math.ceil(cy + wy - 0.5));
+      let sw = 0, tr = 0, tg = 0, tb = 0, scr = 0, scg = 0, scb = 0, sc2 = 0, stcr = 0, stcg = 0, stcb = 0, st2 = 0;
       if (type === 0) {
         const e1x = a * cs, e1y = a * sn, e2x = -b * sn, e2y = b * cs;
         const px0 = cx + e1x + e2x, py0 = cy + e1y + e2y;
@@ -1055,60 +883,22 @@ const FRL_CORE = (() => {
         const px2 = cx - e1x - e2x, py2 = cy - e1y - e2y;
         const px3 = cx - e1x + e2x, py3 = cy - e1y + e2y;
         for (let y = y0; y < y1; y++) {
-          const yc = y + 0.5; let xl = 1e9, xr = -1e9;
-          if ((py0 <= yc && yc < py1) || (py1 <= yc && yc < py0)) { const x = px0 + (yc - py0) * (px1 - px0) / (py1 - py0); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py1 <= yc && yc < py2) || (py2 <= yc && yc < py1)) { const x = px1 + (yc - py1) * (px2 - px1) / (py2 - py1); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py2 <= yc && yc < py3) || (py3 <= yc && yc < py2)) { const x = px2 + (yc - py2) * (px3 - px2) / (py3 - py2); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py3 <= yc && yc < py0) || (py0 <= yc && yc < py3)) { const x = px3 + (yc - py3) * (px0 - px3) / (py0 - py3); if (x < xl) xl = x; if (x > xr) xr = x; }
+          const yc = y + 0.5;
+          let xl = 1e9, xr = -1e9, x;
+          if ((py0 <= yc && yc < py1) || (py1 <= yc && yc < py0)) { x = px0 + ((yc - py0) * (px1 - px0)) / (py1 - py0); if (x < xl) xl = x; if (x > xr) xr = x; }
+          if ((py1 <= yc && yc < py2) || (py2 <= yc && yc < py1)) { x = px1 + ((yc - py1) * (px2 - px1)) / (py2 - py1); if (x < xl) xl = x; if (x > xr) xr = x; }
+          if ((py2 <= yc && yc < py3) || (py3 <= yc && yc < py2)) { x = px2 + ((yc - py2) * (px3 - px2)) / (py3 - py2); if (x < xl) xl = x; if (x > xr) xr = x; }
+          if ((py3 <= yc && yc < py0) || (py0 <= yc && yc < py3)) { x = px3 + ((yc - py3) * (px0 - px3)) / (py0 - py3); if (x < xl) xl = x; if (x > xr) xr = x; }
           let x0 = Math.ceil(xl - 0.5), x1 = Math.ceil(xr - 0.5);
-          if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
+          if (x0 < 0) x0 = 0;
+          if (x1 > W) x1 = W;
           if (x1 <= x0) continue;
-          const ro = y * S;
-          sw += rowW[ro + x1] - rowW[ro + x0];
-          sT += rowWTr[ro + x1] - rowWTr[ro + x0]; sC2 += rowWC2[ro + x1] - rowWC2[ro + x0]; sTC += rowWTC[ro + x1] - rowWTC[ro + x0];
-        }
-      } else {
-        const ia2 = 1 / (a * a), ib2 = 1 / (b * b), cs2 = cs * cs, sn2 = sn * sn;
-        const qa = cs2 * ia2 + sn2 * ib2, qb = 2 * cs * sn * (ia2 - ib2), qc0 = sn2 * ia2 + cs2 * ib2;
-        for (let y = y0; y < y1; y++) {
-          const dy = y + 0.5 - cy;
-          const Cc = dy * dy * qc0 - 1, B = dy * qb, disc = B * B - 4 * qa * Cc;
-          if (disc <= 0) continue;
-          const sq = Math.sqrt(disc), inv2 = 0.5 / qa;
-          const xl = cx + (-B - sq) * inv2, xr = cx + (-B + sq) * inv2;
-          let x0 = Math.ceil(xl - 0.5), x1 = Math.ceil(xr - 0.5);
-          if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
-          if (x1 <= x0) continue;
-          const ro = y * S;
-          sw += rowW[ro + x1] - rowW[ro + x0];
-          sT += rowWTr[ro + x1] - rowWTr[ro + x0]; sC2 += rowWC2[ro + x1] - rowWC2[ro + x0]; sTC += rowWTC[ro + x1] - rowWTC[ro + x0];
-        }
-      }
-      if (sw <= 0) { out.col = 0; return 0; }
-      let col;
-      if (binary) col = sT < 128 * sw ? 0 : 255;
-      else { col = Math.round(sT / sw); if (col < 0) col = 0; else if (col > 255) col = 255; }
-      out.col = col;
-      return 2 * sTC - sC2 - 2 * col * sT + sw * col * col;
-    }
-    function geoApplyGray(j, col) {
-      const type = G.type[j], cx = G.cx[j], cy = G.cy[j], a = G.a[j], b = G.b[j], cs = G.cs[j], sn = G.sn[j];
-      const y0 = G.y0[j], y1 = G.y1[j];
-      if (type === 0) {
-        const e1x = a * cs, e1y = a * sn, e2x = -b * sn, e2y = b * cs;
-        const px0 = cx + e1x + e2x, py0 = cy + e1y + e2y;
-        const px1 = cx + e1x - e2x, py1 = cy + e1y - e2y;
-        const px2 = cx - e1x - e2x, py2 = cy - e1y - e2y;
-        const px3 = cx - e1x + e2x, py3 = cy - e1y + e2y;
-        for (let y = y0; y < y1; y++) {
-          const yc = y + 0.5; let xl = 1e9, xr = -1e9;
-          if ((py0 <= yc && yc < py1) || (py1 <= yc && yc < py0)) { const x = px0 + (yc - py0) * (px1 - px0) / (py1 - py0); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py1 <= yc && yc < py2) || (py2 <= yc && yc < py1)) { const x = px1 + (yc - py1) * (px2 - px1) / (py2 - py1); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py2 <= yc && yc < py3) || (py3 <= yc && yc < py2)) { const x = px2 + (yc - py2) * (px3 - px2) / (py3 - py2); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py3 <= yc && yc < py0) || (py0 <= yc && yc < py3)) { const x = px3 + (yc - py3) * (px0 - px3) / (py0 - py3); if (x < xl) xl = x; if (x > xr) xr = x; }
-          let x0 = Math.ceil(xl - 0.5), x1 = Math.ceil(xr - 0.5);
-          if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
-          if (x1 > x0) C.fill(col, y * W + x0, y * W + x1);
+          const po = y * S;
+          sw += PW[po + x1] - PW[po + x0];
+          tr += PTr[po + x1] - PTr[po + x0]; tg += PTg[po + x1] - PTg[po + x0]; tb += PTb[po + x1] - PTb[po + x0];
+          scr += PCr[po + x1] - PCr[po + x0]; scg += PCg[po + x1] - PCg[po + x0]; scb += PCb[po + x1] - PCb[po + x0];
+          sc2 += PC2[po + x1] - PC2[po + x0]; st2 += PT2[po + x1] - PT2[po + x0];
+          stcr += PTCr[po + x1] - PTCr[po + x0]; stcg += PTCg[po + x1] - PTCg[po + x0]; stcb += PTCb[po + x1] - PTCb[po + x0];
         }
       } else {
         const ia2 = 1 / (a * a), ib2 = 1 / (b * b), cs2 = cs * cs, sn2 = sn * sn;
@@ -1119,475 +909,349 @@ const FRL_CORE = (() => {
           if (disc <= 0) continue;
           const sq = Math.sqrt(disc), inv2 = 0.5 / qa;
           let x0 = Math.ceil(cx + (-B - sq) * inv2 - 0.5), x1 = Math.ceil(cx + (-B + sq) * inv2 - 0.5);
-          if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
-          if (x1 > x0) C.fill(col, y * W + x0, y * W + x1);
+          if (x0 < 0) x0 = 0;
+          if (x1 > W) x1 = W;
+          if (x1 <= x0) continue;
+          const po = y * S;
+          sw += PW[po + x1] - PW[po + x0];
+          tr += PTr[po + x1] - PTr[po + x0]; tg += PTg[po + x1] - PTg[po + x0]; tb += PTb[po + x1] - PTb[po + x0];
+          scr += PCr[po + x1] - PCr[po + x0]; scg += PCg[po + x1] - PCg[po + x0]; scb += PCb[po + x1] - PCb[po + x0];
+          sc2 += PC2[po + x1] - PC2[po + x0]; st2 += PT2[po + x1] - PT2[po + x0];
+          stcr += PTCr[po + x1] - PTCr[po + x0]; stcg += PTCg[po + x1] - PTCg[po + x0]; stcb += PTCb[po + x1] - PTCb[po + x0];
         }
       }
+      if (sw <= 0) return 0;
+      const k1 = 1 - al;
+      const Br = tr - k1 * scr, Bg = tg - k1 * scg, Bb = tb - k1 * scb;
+      let gr, gg, gb;
+      if (fixR !== undefined) { gr = fixR; gg = fixG; gb = fixB; }
+      else {
+        const inv = 1 / (al * sw);
+        gr = clamp(Br * inv, 0, 255); gg = clamp(Bg * inv, 0, 255); gb = clamp(Bb * inv, 0, 255);
+      }
+      out.gr = gr; out.gg = gg; out.gb = gb;
+      const tc = stcr + stcg + stcb;
+      const Eold = st2 - 2 * tc + sc2;
+      const A = st2 - 2 * k1 * tc + k1 * k1 * sc2;
+      const Bq = Br * gr + Bg * gg + Bb * gb;
+      const err = A - 2 * al * Bq + al * al * sw * (gr * gr + gg * gg + gb * gb);
+      return Eold - err;
     }
 
-    for (let i = 0; i < nShapes; i++) {
-      const p = i / Math.max(1, nShapes - 1);
-      const sched = Math.max(2.0, maxSide * Math.pow(1 - p, schPow));
-      const top = topErrGrayW(T, C, w, 160, 4);
-      if (top.length === 0) return;
-      fillCandidates(rng, W, H, sched, top, X0, Y0, X1, Y1, EP.candScale);
-
-      SBG.fill(0);
-      let bestK = -1, bestGain = 0, bestCol = 0;
-      for (let j = 0; j < N; j++) {
-        const xa = X0[j], ya = Y0[j], xb = X1[j], yb = Y1[j];
-        const g = rectGain(xa, ya, xb, yb);
-        if (g < bestGain) { bestGain = g; bestK = j; bestCol = RC.col; }
-        if (!noVar) addTopBox(SBX, SBY, SBW, SBH, SBG, SEEDS, xa, ya, xb, yb, g);
-      }
-      let winGeo = -1, winGeoGain = 0, winGeoCol = 0;
-      if (G) {
-        fillGeo(rng, W, H, sched, top, G, EP.strokes, EP.ellipses);
-        for (let j = 0; j < G.n; j++) {
-          const g = geoRowsGray(j);
-          if (g < winGeoGain) { winGeoGain = g; winGeo = j; winGeoCol = out.col; }
+    // Composite with (1 - al) * C + al * g inside the exact rows the evaluator
+    // scores, then refresh the dynamic prefix sums of the touched rows.
+    function paintShape(type, cx, cy, a, b, cs, sn, gr, gg, gb, al) {
+      const ac = cs < 0 ? -cs : cs, as = sn < 0 ? -sn : sn;
+      let wx, wy;
+      if (type === 0) { wx = a * ac + b * as; wy = a * as + b * ac; }
+      else { wx = Math.sqrt(a * a * ac * ac + b * b * as * as); wy = Math.sqrt(a * a * as * as + b * b * ac * ac); }
+      if (cx - wx < -1e-9 || cx + wx > W + 1e-9 || cy - wy < -1e-9 || cy + wy > H + 1e-9) return false;
+      const y0 = Math.max(0, Math.ceil(cy - wy - 0.5)), y1 = Math.min(H, Math.ceil(cy + wy - 0.5));
+      const k1 = 1 - al;
+      for (let y = y0; y < y1; y++) {
+        let x0, x1;
+        if (type === 0) {
+          const e1x = a * cs, e1y = a * sn, e2x = -b * sn, e2y = b * cs;
+          const px0 = cx + e1x + e2x, py0 = cy + e1y + e2y;
+          const px1 = cx + e1x - e2x, py1 = cy + e1y - e2y;
+          const px2 = cx - e1x - e2x, py2 = cy - e1y - e2y;
+          const px3 = cx - e1x + e2x, py3 = cy - e1y + e2y;
+          const yc = y + 0.5;
+          let xl = 1e9, xr = -1e9, x;
+          if ((py0 <= yc && yc < py1) || (py1 <= yc && yc < py0)) { x = px0 + ((yc - py0) * (px1 - px0)) / (py1 - py0); if (x < xl) xl = x; if (x > xr) xr = x; }
+          if ((py1 <= yc && yc < py2) || (py2 <= yc && yc < py1)) { x = px1 + ((yc - py1) * (px2 - px1)) / (py2 - py1); if (x < xl) xl = x; if (x > xr) xr = x; }
+          if ((py2 <= yc && yc < py3) || (py3 <= yc && yc < py2)) { x = px2 + ((yc - py2) * (px3 - px2)) / (py3 - py2); if (x < xl) xl = x; if (x > xr) xr = x; }
+          if ((py3 <= yc && yc < py0) || (py0 <= yc && yc < py3)) { x = px3 + ((yc - py3) * (px0 - px3)) / (py0 - py3); if (x < xl) xl = x; if (x > xr) xr = x; }
+          x0 = Math.ceil(xl - 0.5); x1 = Math.ceil(xr - 0.5);
+        } else {
+          const ia2 = 1 / (a * a), ib2 = 1 / (b * b), cs2 = cs * cs, sn2 = sn * sn;
+          const qa = cs2 * ia2 + sn2 * ib2, qb = 2 * cs * sn * (ia2 - ib2), qc0 = sn2 * ia2 + cs2 * ib2;
+          const dy = y + 0.5 - cy, Cc = dy * dy * qc0 - 1, B = dy * qb, disc = B * B - 4 * qa * Cc;
+          if (disc <= 0) continue;
+          const sq = Math.sqrt(disc), inv2 = 0.5 / qa;
+          x0 = Math.ceil(cx + (-B - sq) * inv2 - 0.5); x1 = Math.ceil(cx + (-B + sq) * inv2 - 0.5);
         }
-      }
-      if (bestK < 0 || bestGain >= -0.25) return;
-
-      let winner = 0, winGain = bestGain, winCol = bestCol, rBest = -1;
-      if (winGeoGain < winGain - 0.25) { winGain = winGeoGain; winCol = winGeoCol; winner = 3; }
-
-      if (!noVar) {
-        RBG.fill(0);
-        let nRef = 0;
-        for (let s = 0; s < SEEDS; s++) {
-          if (SBG[s] >= 0) break;
-          box[0] = SBX[s]; box[1] = SBY[s]; box[2] = SBW[s]; box[3] = SBH[s];
-          let dup = false;
-          for (let q = 0; q < nRef; q++) {
-            if (RBX[q] === box[0] && RBY[q] === box[1] && RBW[q] === box[2] && RBH[q] === box[3]) { dup = true; break; }
-          }
-          if (dup) continue;
-          if (nRef >= K && SBG[s] >= RBG[K - 1]) continue;
-          const g = refineBox(box);
-          if (nRef >= K && g >= RBG[K - 1]) continue;
-          let pos = nRef < K ? nRef++ : K - 1;
-          while (pos > 0 && g < RBG[pos - 1]) {
-            RBG[pos] = RBG[pos - 1]; RBX[pos] = RBX[pos - 1]; RBY[pos] = RBY[pos - 1]; RBW[pos] = RBW[pos - 1]; RBH[pos] = RBH[pos - 1]; RBC[pos] = RBC[pos - 1];
-            pos--;
-          }
-          RBG[pos] = g; RBX[pos] = box[0]; RBY[pos] = box[1]; RBW[pos] = box[2]; RBH[pos] = box[3]; RBC[pos] = RC.col;
-        }
-        let rGain = 0, rCol = winCol;
-        for (let q = 0; q < nRef; q++) if (RBG[q] < rGain - 1e-7) { rGain = RBG[q]; rBest = q; rCol = RBC[q]; }
-        if (rBest >= 0 && rGain < winGain - 1e-7) { winGain = rGain; winCol = rCol; winner = 1; }
-        let winVar = null, winVarQ = 0, winVarGain = winGain, winVarCol = 0;
-        for (let q = 0; q < nRef && q < K; q++) {
-          if (RBG[q] >= 0) break;
-          const bx = RBX[q], by = RBY[q], bw = RBW[q] - bx, bh = RBH[q] - by;
-          for (let vi = 0; vi < maxVar; vi++) {
-            const v = VARIANTS[vi];
-            if (v.k === 2) continue;
-            const g = scoreVar(v, bx, by, bw, bh);
-            if (g < winVarGain - 0.25) { winVarGain = g; winVar = v; winVarQ = q; winVarCol = out.col; }
+        if (x0 < 0) x0 = 0;
+        if (x1 > W) x1 = W;
+        if (x1 <= x0) continue;
+        const ro = y * W;
+        if (al >= 1) {
+          Cr.fill(gr, ro + x0, ro + x1); Cg.fill(gg, ro + x0, ro + x1); Cb.fill(gb, ro + x0, ro + x1);
+        } else {
+          for (let x = ro + x0, xe = ro + x1; x < xe; x++) {
+            Cr[x] = k1 * Cr[x] + al * gr; Cg[x] = k1 * Cg[x] + al * gg; Cb[x] = k1 * Cb[x] + al * gb;
           }
         }
-        if (winVar && winVarGain < winGain - 0.25) {
-          const bx = RBX[winVarQ], by = RBY[winVarQ], bw = RBW[winVarQ] - bx, bh = RBH[winVarQ] - by;
-          applyVar(winVar, bx, by, bw, bh, winVarCol);
-          updateState(by, by + bh, bx);
-          yield {
-            kind: winVar.k, x0: bx, y0: by, x1: bx + bw, y1: by + bh, fx: winVar.fx, fy: winVar.fy,
-            rot: 0, cb: winVar.cb, r: winVarCol, g: winVarCol, b: winVarCol, _v: winVar,
-          };
-          continue;
+      }
+      let eOld = 0;
+      for (let y = y0; y < y1; y++) eOld += rowE[y];
+      refreshRows(y0, y1);
+      let eNew = 0;
+      for (let y = y0; y < y1; y++) eNew += rowE[y];
+      Etot += eNew - eOld;
+      return true;
+    }
+
+    // ---- snapping to what the livery code can store -------------------------
+    // Kind 0002 is a 128px square drawn from 0.001..0.999 (0.998 visible), kind
+    // 0003 an ellipse inscribed in 129px (1.0 visible). One size-field unit
+    // draws texPx / 50 canvas units, so the visible half-axis grows in steps of
+    // cw * texPx / 50 / unit / 2, and the centre in steps of 1 / unit. A shape
+    // has to stay inside the grid: the game does not clip decals at the plate.
+    const TW = { 0: 128, 1: 129 }, CW = { 0: 0.998, 1: 1 };
+    const SN = { type: 0, cx: 0, cy: 0, a: 0, b: 0, cs: 1, sn: 0, rotDeg: 0 };
+    function snap(cand) {
+      const type = cand.type, tw = TW[type], cw = CW[type];
+      let thDeg = ((Math.round((cand.th * 180) / Math.PI) % 360) + 360) % 360;
+      const th = (thDeg * Math.PI) / 180, cs = Math.cos(th), sn = Math.sin(th);
+      const lat = (cw * tw) / (50 * unit) / 2;
+      let na = Math.max(1, Math.round(cand.a / lat)), nb = Math.max(1, Math.round(cand.b / lat));
+      const ac = Math.abs(cs), as = Math.abs(sn);
+      const ext = (x, y) => (type === 0 ? [x * ac + y * as, x * as + y * ac]
+        : [Math.sqrt(x * x * ac * ac + y * y * as * as), Math.sqrt(x * x * as * as + y * y * ac * ac)]);
+      // how much each half-axis contributes to the bounding half-width / -height
+      const con = (x, y) => (type === 0 ? [x * ac, y * as, x * as, y * ac] : [x * ac * ac, y * as * as, x * as * as, y * ac * ac]);
+      let e = ext(na * lat, nb * lat), cx0, cy0;
+      let guard = 0;
+      while ((e[0] * 2 > W + 1e-9 || e[1] * 2 > H + 1e-9) && guard++ < 100000) {
+        const badX = e[0] * 2 > W + 1e-9, badY = e[1] * 2 > H + 1e-9;
+        cx0 = con(na * lat, nb * lat);
+        let shrinkA;
+        if (badX && badY) shrinkA = na >= nb;
+        else if (badX) shrinkA = cx0[0] >= cx0[1];
+        else shrinkA = cx0[2] >= cx0[3];
+        if (shrinkA) na = Math.max(1, na - 1); else nb = Math.max(1, nb - 1);
+        if (na === 1 && nb === 1) break;
+        e = ext(na * lat, nb * lat);
+      }
+      const wx = e[0], wy = e[1];
+      const a = na * lat, b = nb * lat;
+      let cx = Math.round((cand.cx - W / 2) * unit) / unit + W / 2;
+      let cy = Math.round((cand.cy - H / 2) * unit) / unit + H / 2;
+      const xmin = Math.ceil(wx * unit - 1e-6) / unit, xmax = Math.floor((W - wx) * unit + 1e-6) / unit;
+      if (xmin <= xmax) cx = clamp(cx, xmin, xmax); else cx = W / 2;
+      const ymin = Math.ceil(wy * unit - 1e-6) / unit, ymax = Math.floor((H - wy) * unit + 1e-6) / unit;
+      if (ymin <= ymax) cy = clamp(cy, ymin, ymax); else cy = H / 2;
+      SN.type = type; SN.cx = cx; SN.cy = cy; SN.a = a; SN.b = b; SN.cs = cs; SN.sn = sn;
+      SN.rotDeg = thDeg >= 180 ? thDeg - 360 : thDeg;
+      return SN;
+    }
+
+    // best in-lattice colour + opacity for a snapped shape (exact gain)
+    const FIN = { gain: 0, r: 0, g: 0, b: 0, op: 255 };
+    function finishShape(type, cx, cy, a, b, cs, sn, al) {
+      const g0 = evalShape(type, cx, cy, a, b, cs, sn, al);
+      if (!(g0 > 0)) return false;
+      let qr, qg, qb;
+      if (binary) { qr = out.gr >= 127.5 ? 255 : 0; qg = qr; qb = qr; }
+      else if (gray) { qr = clamp(Math.round(out.gr), 0, 255); qg = qr; qb = qr; }
+      else { qr = clamp(Math.round(out.gr), 0, 255); qg = clamp(Math.round(out.gg), 0, 255); qb = clamp(Math.round(out.gb), 0, 255); }
+      const g = evalShape(type, cx, cy, a, b, cs, sn, al, qr, qg, qb);
+      if (!(g > 0)) return false;
+      FIN.gain = g; FIN.r = qr; FIN.g = qg; FIN.b = qb; FIN.op = Math.round(al * 255);
+      return true;
+    }
+
+    // ---- candidate pool and polish ------------------------------------------
+    const topList = [];
+    function rebuildTop() {
+      const e = new Float32Array(n);
+      let maxE = 0;
+      for (let i = 0; i < n; i++) {
+        const dr = Tr[i] - Cr[i], dg = Tg[i] - Cg[i], db = Tb[i] - Cb[i];
+        const v = w[i] * (dr * dr + dg * dg + db * db);
+        e[i] = v; if (v > maxE) maxE = v;
+      }
+      topList.length = 0;
+      if (maxE <= 0) return;
+      const NB = 128, cnt = new Int32Array(NB);
+      for (let i = 0; i < n; i++) {
+        const v = e[i]; if (v <= 0) continue;
+        const b = Math.min(NB - 1, Math.floor(Math.sqrt(v / maxE) * NB));
+        cnt[b]++;
+      }
+      let acc = 0, bsel = NB;
+      const poolN = opts.poolN === undefined ? 12000 : Math.max(64, opts.poolN | 0);
+      while (bsel > 0) { bsel--; if (acc + cnt[bsel] >= poolN) break; acc += cnt[bsel]; }
+      const thr = maxE * (bsel / NB) * (bsel / NB);
+      for (let i = 0; i < n; i++) if (e[i] > thr) topList.push(i);
+    }
+
+    function polish(type, cx, cy, a, b, th, al) {
+      let g = evalShape(type, cx, cy, a, b, Math.cos(th), Math.sin(th), al);
+      if (g <= 0) return null;
+      let sp = Math.max(0.4, 0.3 * Math.min(a, b)), ss = sp, sa = 0.35;
+      for (let pass = 0; pass < PASSES; pass++) {
+        for (let iter = 0; iter < 8; iter++) {
+          let moved = false;
+          for (let k = 0; k < 2 && !moved; k++) {
+            for (let sg = 1; sg >= -1 && !moved; sg -= 2) {
+              const nx = k === 0 ? cx + sg * sp : cx, ny = k === 1 ? cy + sg * sp : cy;
+              const q = evalShape(type, nx, ny, a, b, Math.cos(th), Math.sin(th), al);
+              if (q > g * 1.0000001 + 1e-6) { g = q; cx = nx; cy = ny; moved = true; }
+            }
+          }
+          if (moved) continue;
+          for (let k = 0; k < 2 && !moved; k++) {
+            for (let sg = 1; sg >= -1 && !moved; sg -= 2) {
+              const na = k === 0 ? a + sg * ss : a, nb = k === 1 ? b + sg * ss : b;
+              if (na < 0.36 || nb < 0.36 || na > maxSide || nb > maxSide) continue;
+              const q = evalShape(type, cx, cy, na, nb, Math.cos(th), Math.sin(th), al);
+              if (q > g * 1.0000001 + 1e-6) { g = q; a = na; b = nb; moved = true; }
+            }
+          }
+          if (moved) continue;
+          if (Math.min(a, b) > 0.8 && Math.abs(a - b) > 0.2) {
+            for (let sg = 1; sg >= -1 && !moved; sg -= 2) {
+              const nt = th + sg * sa;
+              const q = evalShape(type, cx, cy, a, b, Math.cos(nt), Math.sin(nt), al);
+              if (q > g * 1.0000001 + 1e-6) { g = q; th = nt; moved = true; }
+            }
+          }
+          if (!moved) break;
         }
+        sp *= 0.55; ss *= 0.55; sa *= 0.55;
+        if (sp < 0.06 && ss < 0.06 && sa < 0.003) break;
       }
-      if (winner === 3) {
-        geoApplyGray(winGeo, winCol);
-        updateState(G.y0[winGeo], G.y1[winGeo], Math.max(0, Math.floor(G.cx[winGeo] - G.a[winGeo] - G.b[winGeo] - 1)));
-        const rotDeg = Math.round(Math.atan2(G.sn[winGeo], G.cs[winGeo]) * 180 / Math.PI);
-        yield {
-          geo: G.type[winGeo] === 0 ? 1 : 2, kind: G.type[winGeo] === 0 ? 2 : 3, rot: rotDeg,
-          cx: G.cx[winGeo], cy: G.cy[winGeo], ha: G.a[winGeo], hb: G.b[winGeo],
-          r: winCol, g: winCol, b: winCol,
-        };
-        continue;
+      return { type, cx, cy, a, b, th, gain: g, alpha: al };
+    }
+
+    // ---- greedy loop --------------------------------------------------------
+    const cType = new Int8Array(M), cFam = new Int8Array(M);
+    const cCx = new Float64Array(M), cCy = new Float64Array(M), cA = new Float64Array(M), cB = new Float64Array(M);
+    const cTh = new Float64Array(M), cG = new Float64Array(M), cAl = new Float64Array(M);
+    const shapes = [];
+    let nBad = 0;
+    for (let it = 0; it < nShapes; it++) {
+      const p = it / Math.max(1, nShapes - 1);
+      const sched = Math.max(sminFloor, S0 * Math.pow(Math.max(0, 1 - p), schPow));
+      if (topList.length === 0 || it % 6 === 0 || it === 1) rebuildTop();
+      const tl = topList.length;
+      if (tl === 0) break;
+      let best = null, bestFam = 0, capNow = sched;
+      const glazing = it >= opaqueN && alphaLevels.length > 0 && alphaProb > 0;
+      for (let attempt = 0; attempt < 3 && !best; attempt++) {
+        const capS = capNow;
+        let nB = 0, nS = 0;
+        for (let j = 0; j < M; j++) {
+          const anchor = topList[(rng() * tl) | 0];
+          const ay = (anchor / W) | 0, ax = anchor - ay * W;
+          const isStroke = rng() < pStroke;
+          let al = 1;
+          if (glazing && rng() < alphaProb) al = alphaLevels[(rng() * alphaLevels.length) | 0];
+          const capG = al < 1 ? Math.max(capS, glazeCap) : capS;
+          let type, th, a, b, cx, cy;
+          if (isStroke) {
+            nS++;
+            if (rng() < 0.68 && coh[anchor] > 0.12) th = Math.atan2(dirY[anchor], dirX[anchor]) + (rng() - 0.5) * 0.14;
+            else th = rng() * Math.PI;
+            const maxLen = Math.min(capG, strokeMax);
+            const full = 2.6 * Math.pow(Math.max(3, maxLen) / 2.6, Math.pow(rng(), strokeBias));
+            a = Math.max(1, full * 0.5);
+            const thinMax = Math.min(a * 0.6, strokeThickMax);
+            b = thinMax <= 0.42 ? 0.42 : 0.42 + Math.pow(rng(), 1.6) * (thinMax - 0.42);
+            type = rng() < ellProb ? 1 : 0;
+            const u = (rng() * 2 - 1) * a * 0.82, v = (rng() - 0.5) * b * 0.6;
+            const ct = Math.cos(th), st = Math.sin(th);
+            cx = ax + 0.5 - u * ct + v * st;
+            cy = ay + 0.5 - u * st - v * ct;
+          } else {
+            nB++;
+            type = rng() < ellProb ? 1 : 0;
+            th = rng() * Math.PI;
+            const full = 2.2 * Math.pow(Math.max(2.6, capG) / 2.2, Math.pow(rng(), sizeBias));
+            a = Math.max(0.42, full * 0.5);
+            b = Math.max(0.42, a * (aspectMin + (1 - aspectMin) * Math.pow(rng(), 0.5)));
+            if (rng() < 0.5) { cx = ax + 0.5 + (rng() - 0.5) * 1.6; cy = ay + 0.5 + (rng() - 0.5) * 1.6; }
+            else {
+              const r = Math.sqrt(rng()), ph = rng() * 6.283185307, lu = Math.cos(ph) * r * a, lv = Math.sin(ph) * r * b;
+              cx = ax + 0.5 - (lu * Math.cos(th) - lv * Math.sin(th));
+              cy = ay + 0.5 - (lu * Math.sin(th) + lv * Math.cos(th));
+            }
+          }
+          // keep the candidate inside the grid
+          {
+            const ac = Math.abs(Math.cos(th)), as = Math.abs(Math.sin(th));
+            let wx, wy;
+            if (type === 0) { wx = a * ac + b * as; wy = a * as + b * ac; }
+            else { wx = Math.sqrt(a * a * ac * ac + b * b * as * as); wy = Math.sqrt(a * a * as * as + b * b * ac * ac); }
+            if (wx * 2 > W || wy * 2 > H) {
+              const k = Math.min(W / (2 * wx), H / (2 * wy)) * 0.995;
+              a *= k; b *= k; wx *= k; wy *= k;
+            }
+            if (cx < wx) cx = wx + 1e-6; else if (cx > W - wx) cx = W - wx - 1e-6;
+            if (cy < wy) cy = wy + 1e-6; else if (cy > H - wy) cy = H - wy - 1e-6;
+          }
+          cType[j] = type; cFam[j] = isStroke ? 1 : 0;
+          cCx[j] = cx; cCy[j] = cy; cA[j] = a; cB[j] = b; cTh[j] = th; cAl[j] = al;
+          cG[j] = evalShape(type, cx, cy, a, b, Math.cos(th), Math.sin(th), al);
+        }
+        // polish the best blobs and the best strokes separately
+        for (let fam = 0; fam < 2; fam++) {
+          const KF = Math.min(fam === 0 ? KB : KS, fam === 0 ? nB : nS);
+          for (let k = 0; k < KF; k++) {
+            let bi = -1, bg = 0;
+            for (let j = 0; j < M; j++) if (cFam[j] === fam && cG[j] > bg) { bg = cG[j]; bi = j; }
+            if (bi < 0) break;
+            cG[bi] = 0;
+            const res = polish(cType[bi], cCx[bi], cCy[bi], cA[bi], cB[bi], cTh[bi], cAl[bi]);
+            if (res && (!best || res.gain > best.gain)) { best = res; bestFam = fam; }
+          }
+        }
+        if (!best) capNow = capS * 0.45;
       }
-      let bx0, by0, bx1, by1;
-      if (winner === 1 && rBest >= 0) {
-        bx0 = RBX[rBest]; by0 = RBY[rBest]; bx1 = RBW[rBest]; by1 = RBH[rBest]; winCol = RBC[rBest];
-      } else { bx0 = X0[bestK]; by0 = Y0[bestK]; bx1 = X1[bestK]; by1 = Y1[bestK]; winCol = bestCol; }
-      for (let y = by0; y < by1; y++) C.fill(winCol, y * W + bx0, y * W + bx1);
-      updateState(by0, by1, bx0);
-      yield { kind: 2, x0: bx0, y0: by0, x1: bx1, y1: by1, fx: 1, fy: 1, rot: 0, cb: [0, 0, 1, 1], r: winCol, g: winCol, b: winCol };
+      if (!best) break;
+      // the other primitive on the winner's geometry
+      {
+        const alt = best.type === 0 ? 1 : 0;
+        const res = polish(alt, best.cx, best.cy, best.a, best.b, best.th, best.alpha);
+        if (res && res.gain > best.gain * 1.0005) { best = res; bestFam = 1 - bestFam; }
+      }
+      // snap to the code lattice: prefer the polished alpha, fall back to opaque
+      snap(best);
+      let op = best.alpha < 1 ? clamp(Math.round(best.alpha * 255), 1, 254) : 255;
+      let ok = finishShape(SN.type, SN.cx, SN.cy, SN.a, SN.b, SN.cs, SN.sn, op / 255);
+      if (!ok && op < 255) { op = 255; ok = finishShape(SN.type, SN.cx, SN.cy, SN.a, SN.b, SN.cs, SN.sn, 1); }
+      if (!ok) { nBad++; continue; }
+      if (!paintShape(SN.type, SN.cx, SN.cy, SN.a, SN.b, SN.cs, SN.sn, FIN.r, FIN.g, FIN.b, op / 255)) { nBad++; continue; }
+      const shape = {
+        geo: SN.type === 0 ? 1 : 2, kind: SN.type === 0 ? 2 : 3, rot: SN.rotDeg,
+        cx: SN.cx, cy: SN.cy, ha: SN.a, hb: SN.b, r: FIN.r, g: FIN.g, b: FIN.b, op,
+      };
+      shapes.push(shape);
+      yield shape;
     }
   }
 
   // -------------------------------------------------------------------------
-  // Colour painter (v5): saliency-weighted greedy search, same structure as
-  // the B/W painter. Target: Float32Array(W*H*3); each shape takes the
-  // weighted mean RGB inside it. Near-white pixels (all channels >= whiteCut,
-  // default 248) snap to white.
-  // opts: {shapes, seed, whiteCut, rectOnly, effort, kbox, noGeo, noVar, wm}
+  // B/W painter: target is a Float32Array(W*H) luminance raster; smooth
+  // grayscale by default (pass binary: true for hard black / white shapes).
+  // -------------------------------------------------------------------------
+  function* paintGray(target, W, H, opts = {}) {
+    const n = W * H, binary = opts.binary === true;
+    const T = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const v = clamp(Math.round(target[i]), 0, 255);
+      T[i] = binary ? (v < 128 ? 0 : 255) : v;
+    }
+    yield* paintCore(T, T, T, W, H, opts, true);
+  }
+
+  // -------------------------------------------------------------------------
+  // Colour painter: target is Float32Array(W*H*3) RGB. Near-white pixels (all
+  // channels >= whiteCut, default 248) snap to pure white.
+  // opts: {shapes, seed, effort, whiteCut, box, wm, wmD0, bgBoost, alphas, ...}
   // -------------------------------------------------------------------------
   function* paintColor(target, W, H, opts = {}) {
-    const nShapes = opts.shapes | 0;
-    const schPow = opts.pow === undefined ? 1.25 : +opts.pow;
-    const rng = makeRng(opts.seed === undefined ? 7 : opts.seed);
-    const whiteCut = opts.whiteCut === undefined ? 248 : opts.whiteCut;
-    const rectOnly = !!opts.rectOnly;
-    const noGeo = !!opts.noGeo || rectOnly, noVar = !!opts.noVar || rectOnly;
-    const EP = effortParams(opts);
-    const SEEDS = EP.seeds, PASSES = EP.passes, PROBES = EP.probes;
-    const K = Math.min(EP.kbox, SEEDS), N = candCounts(EP.candScale).N;
     const n = W * H;
+    const whiteCut = opts.whiteCut === undefined ? 248 : opts.whiteCut;
     const Tr = new Float32Array(n), Tg = new Float32Array(n), Tb = new Float32Array(n);
     for (let i = 0, j = 0; i < n; i++, j += 3) {
       let r = target[j], g = target[j + 1], b = target[j + 2];
       if (whiteCut !== null && r >= whiteCut && g >= whiteCut && b >= whiteCut) { r = 255; g = 255; b = 255; }
       Tr[i] = r; Tg[i] = g; Tb[i] = b;
     }
-    const maxSide = Math.max(W, H);
-    const wm = opts.wm === undefined ? 4 : +opts.wm;
-    const wmR = opts.wmR !== undefined ? Math.max(1, opts.wmR | 0) : Math.max(2, Math.round(maxSide / 100));
-    const wmD0 = opts.wmD0 === undefined ? 16 : +opts.wmD0;
-    const w = makeSaliency(Tr, Tg, Tb, W, H, wm, wmR, wmD0);
-    const Cr = new Float32Array(n), Cg = new Float32Array(n), Cb = new Float32Array(n);
-    Cr.fill(255); Cg.fill(255); Cb.fill(255);
-    const S = W + 1, PS = S * (H + 1), RH = S * H;
-    const prefW = new Float64Array(PS), prefWTr = new Float64Array(PS), prefWTg = new Float64Array(PS), prefWTb = new Float64Array(PS);
-    const prefWC2 = new Float64Array(PS), prefWTC = new Float64Array(PS);
-    const rowW = new Float64Array(RH), rowWTr = new Float64Array(RH), rowWTg = new Float64Array(RH), rowWTb = new Float64Array(RH);
-    const rowWC2 = new Float64Array(RH), rowWTC = new Float64Array(RH);
-    wPrefAll(w, Tr, Tg, Tb, W, H, { prefW, prefWTr, prefWTg, prefWTb, rowW, rowWTr, rowWTg, rowWTb });
-    // Initial canvas is white.
-    {
-      let rc2 = 0, rtc = 0;
-      for (let y = 0; y < H; y++) {
-        const rp = y * S, po = (y + 1) * S, up = y * S;
-        rowWC2[rp] = 0; rowWTC[rp] = 0;
-        for (let x = 0; x < W; x++) {
-          const i = y * W + x, wi = w[i];
-          rc2 += wi * 3 * 65025; rtc += wi * 255 * (Tr[i] + Tg[i] + Tb[i]);
-          rowWC2[rp + x + 1] = rc2; rowWTC[rp + x + 1] = rtc;
-          prefWC2[po + x + 1] = prefWC2[up + x + 1] + rc2; prefWTC[po + x + 1] = prefWTC[up + x + 1] + rtc;
-        }
-      }
-    }
-
-    const acc2 = new Float64Array(S), accTC = new Float64Array(S);
-    function updateState(y0, y1, c0) {
-      const k0 = c0 + 1;
-      for (let k = k0; k <= W; k++) { acc2[k] = 0; accTC[k] = 0; }
-      for (let y = y0; y < y1; y++) {
-        const so = y * W, rp = y * S, po = (y + 1) * S;
-        let r2 = rowWC2[rp + c0], rtc = rowWTC[rp + c0];
-        for (let x = c0; x < W; x++) {
-          const i = so + x, wi = w[i];
-          const cr = Cr[i], cg = Cg[i], cb = Cb[i];
-          r2 += wi * (cr * cr + cg * cg + cb * cb);
-          rtc += wi * (Tr[i] * cr + Tg[i] * cg + Tb[i] * cb);
-          const k = x + 1;
-          const d2 = r2 - rowWC2[rp + k];
-          if (d2 !== 0) { acc2[k] += d2; rowWC2[rp + k] = r2; }
-          const dtc = rtc - rowWTC[rp + k];
-          if (dtc !== 0) { accTC[k] += dtc; rowWTC[rp + k] = rtc; }
-          prefWC2[po + k] += acc2[k];
-          prefWTC[po + k] += accTC[k];
-        }
-      }
-      for (let y = y1; y < H; y++) {
-        const po = (y + 1) * S;
-        for (let k = k0; k <= W; k++) { prefWC2[po + k] += acc2[k]; prefWTC[po + k] += accTC[k]; }
-      }
-    }
-
-    const RC = { r: 0, g: 0, b: 0 };
-    function rectGain(x0, y0, x1, y1) {
-      const i11 = y1 * S + x1, i01 = y0 * S + x1, i10 = y1 * S + x0, i00 = y0 * S + x0;
-      const sw = prefW[i11] - prefW[i01] - prefW[i10] + prefW[i00];
-      if (sw <= 0) { RC.r = RC.g = RC.b = 0; return 0; }
-      const sTr = prefWTr[i11] - prefWTr[i01] - prefWTr[i10] + prefWTr[i00];
-      const sTg = prefWTg[i11] - prefWTg[i01] - prefWTg[i10] + prefWTg[i00];
-      const sTb = prefWTb[i11] - prefWTb[i01] - prefWTb[i10] + prefWTb[i00];
-      const sC2 = prefWC2[i11] - prefWC2[i01] - prefWC2[i10] + prefWC2[i00];
-      const sTC = prefWTC[i11] - prefWTC[i01] - prefWTC[i10] + prefWTC[i00];
-      let cr = Math.round(sTr / sw), cg = Math.round(sTg / sw), cb = Math.round(sTb / sw);
-      if (cr < 0) cr = 0; else if (cr > 255) cr = 255;
-      if (cg < 0) cg = 0; else if (cg > 255) cg = 255;
-      if (cb < 0) cb = 0; else if (cb > 255) cb = 255;
-      RC.r = cr; RC.g = cg; RC.b = cb;
-      return 2 * sTC - sC2 - 2 * (cr * sTr + cg * sTg + cb * sTb) + sw * (cr * cr + cg * cg + cb * cb);
-    }
-
-    function refineBox(bx) {
-      let x0 = bx[0], y0 = bx[1], x1 = bx[2], y1 = bx[3];
-      let best = rectGain(x0, y0, x1, y1), br = RC.r, bgc = RC.g, bb = RC.b;
-      for (let ps = 0; ps < PASSES; ps++) {
-        let improved = false;
-        for (let e = 0; e < 4; e++) {
-          const span = e < 2 ? x1 - x0 : y1 - y0;
-          if (span < 3) continue;
-          const cur = e === 0 ? x0 : e === 1 ? x1 : e === 2 ? y0 : y1;
-          let bv = cur, bg = best, cr = br, cg = bgc, cb = bb;
-          const lo = e === 0 ? 0 : e === 1 ? x0 + 2 : e === 2 ? 0 : y0 + 2;
-          const hi = e === 0 ? x1 - 2 : e === 1 ? W : e === 2 ? y1 - 2 : H;
-          const step = Math.max(1, Math.trunc((hi - lo) / (PROBES + 1)));
-          for (let p = 1; p <= PROBES; p++) {
-            const v = Math.min(hi, lo + p * step);
-            let g;
-            if (e === 0) g = rectGain(v, y0, x1, y1);
-            else if (e === 1) g = rectGain(x0, y0, v, y1);
-            else if (e === 2) g = rectGain(x0, v, x1, y1);
-            else g = rectGain(x0, y0, x1, v);
-            if (g < bg - 1e-7) { bg = g; bv = v; cr = RC.r; cg = RC.g; cb = RC.b; improved = true; }
-          }
-          if (bv !== cur) {
-            if (e === 0) x0 = bv; else if (e === 1) x1 = bv; else if (e === 2) y0 = bv; else y1 = bv;
-            best = bg; br = cr; bgc = cg; bb = cb;
-          }
-        }
-        if (!improved) break;
-      }
-      bx[0] = x0; bx[1] = y0; bx[2] = x1; bx[3] = y1;
-      RC.r = br; RC.g = bgc; RC.b = bb;
-      return best;
-    }
-
-    const maxVar = VARIANTS.length;
-    const X0 = new Int32Array(N), Y0 = new Int32Array(N), X1 = new Int32Array(N), Y1 = new Int32Array(N);
-    const SBX = new Int32Array(SEEDS), SBY = new Int32Array(SEEDS), SBW = new Int32Array(SEEDS), SBH = new Int32Array(SEEDS);
-    const SBG = new Float64Array(SEEDS);
-    const RBX = new Int32Array(K), RBY = new Int32Array(K), RBW = new Int32Array(K), RBH = new Int32Array(K);
-    const RBG = new Float64Array(K), RBR = new Float64Array(K), RBGc = new Float64Array(K), RBB = new Float64Array(K);
-    const box = new Int32Array(4);
-    const out = { r: 0, g: 0, b: 0 };
-    const G = noGeo ? null : makeGeoBuf(EP.strokes + EP.ellipses + 8);
-
-    function scoreVar(v, bx, by, bw, bh) {
-      const invH = NR / bh, spanW = bw, rs = v.rowStart, sp = v.spans;
-      let sw = 0, sTr = 0, sTg = 0, sTb = 0, sC2 = 0, sTC = 0;
-      for (let y = by; y < by + bh; y++) {
-        let r = ((y + 0.5 - by) * invH) | 0;
-        if (r < 0) r = 0; else if (r >= NR) r = NR - 1;
-        const a = rs[r], b = rs[r + 1];
-        if (a === b) continue;
-        const ro = y * S;
-        for (let k = a; k < b; k++) {
-          const xa = bx + sp[k * 2] * spanW, xb = bx + sp[k * 2 + 1] * spanW;
-          let x0 = Math.ceil(xa - 0.5), x1 = Math.ceil(xb - 0.5);
-          if (x0 < bx) x0 = bx; if (x1 > bx + bw) x1 = bx + bw;
-          if (x1 <= x0) continue;
-          sw += rowW[ro + x1] - rowW[ro + x0];
-          sTr += rowWTr[ro + x1] - rowWTr[ro + x0];
-          sTg += rowWTg[ro + x1] - rowWTg[ro + x0];
-          sTb += rowWTb[ro + x1] - rowWTb[ro + x0];
-          sC2 += rowWC2[ro + x1] - rowWC2[ro + x0];
-          sTC += rowWTC[ro + x1] - rowWTC[ro + x0];
-        }
-      }
-      if (sw <= 0) return 0;
-      let qr = Math.round(sTr / sw), qg = Math.round(sTg / sw), qb = Math.round(sTb / sw);
-      if (qr < 0) qr = 0; else if (qr > 255) qr = 255;
-      if (qg < 0) qg = 0; else if (qg > 255) qg = 255;
-      if (qb < 0) qb = 0; else if (qb > 255) qb = 255;
-      out.r = qr; out.g = qg; out.b = qb;
-      return 2 * sTC - sC2 - 2 * (qr * sTr + qg * sTg + qb * sTb) + sw * (qr * qr + qg * qg + qb * qb);
-    }
-    function applyVar(v, bx, by, bw, bh, r, g, b) {
-      const invH = NR / bh, spanW = bw, rs = v.rowStart, sp = v.spans;
-      for (let y = by; y < by + bh; y++) {
-        let rr = ((y + 0.5 - by) * invH) | 0;
-        if (rr < 0) rr = 0; else if (rr >= NR) rr = NR - 1;
-        const a = rs[rr], b2 = rs[rr + 1], ro = y * W;
-        if (a === b2) continue;
-        for (let k = a; k < b2; k++) {
-          const xa = bx + sp[k * 2] * spanW, xb = bx + sp[k * 2 + 1] * spanW;
-          let x0 = Math.ceil(xa - 0.5), x1 = Math.ceil(xb - 0.5);
-          if (x0 < bx) x0 = bx; if (x1 > bx + bw) x1 = bx + bw;
-          if (x1 > x0) {
-            Cr.fill(r, ro + x0, ro + x1); Cg.fill(g, ro + x0, ro + x1); Cb.fill(b, ro + x0, ro + x1);
-          }
-        }
-      }
-    }
-
-    function geoRowsColor(j) {
-      const type = G.type[j], cx = G.cx[j], cy = G.cy[j], a = G.a[j], b = G.b[j], cs = G.cs[j], sn = G.sn[j];
-      const y0 = G.y0[j], y1 = G.y1[j];
-      let sw = 0, sTr = 0, sTg = 0, sTb = 0, sC2 = 0, sTC = 0;
-      if (type === 0) {
-        const e1x = a * cs, e1y = a * sn, e2x = -b * sn, e2y = b * cs;
-        const px0 = cx + e1x + e2x, py0 = cy + e1y + e2y;
-        const px1 = cx + e1x - e2x, py1 = cy + e1y - e2y;
-        const px2 = cx - e1x - e2x, py2 = cy - e1y - e2y;
-        const px3 = cx - e1x + e2x, py3 = cy - e1y + e2y;
-        for (let y = y0; y < y1; y++) {
-          const yc = y + 0.5; let xl = 1e9, xr = -1e9;
-          if ((py0 <= yc && yc < py1) || (py1 <= yc && yc < py0)) { const x = px0 + (yc - py0) * (px1 - px0) / (py1 - py0); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py1 <= yc && yc < py2) || (py2 <= yc && yc < py1)) { const x = px1 + (yc - py1) * (px2 - px1) / (py2 - py1); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py2 <= yc && yc < py3) || (py3 <= yc && yc < py2)) { const x = px2 + (yc - py2) * (px3 - px2) / (py3 - py2); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py3 <= yc && yc < py0) || (py0 <= yc && yc < py3)) { const x = px3 + (yc - py3) * (px0 - px3) / (py0 - py3); if (x < xl) xl = x; if (x > xr) xr = x; }
-          let x0 = Math.ceil(xl - 0.5), x1 = Math.ceil(xr - 0.5);
-          if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
-          if (x1 <= x0) continue;
-          const ro = y * S;
-          sw += rowW[ro + x1] - rowW[ro + x0];
-          sTr += rowWTr[ro + x1] - rowWTr[ro + x0]; sTg += rowWTg[ro + x1] - rowWTg[ro + x0]; sTb += rowWTb[ro + x1] - rowWTb[ro + x0];
-          sC2 += rowWC2[ro + x1] - rowWC2[ro + x0]; sTC += rowWTC[ro + x1] - rowWTC[ro + x0];
-        }
-      } else {
-        const ia2 = 1 / (a * a), ib2 = 1 / (b * b), cs2 = cs * cs, sn2 = sn * sn;
-        const qa = cs2 * ia2 + sn2 * ib2, qb = 2 * cs * sn * (ia2 - ib2), qc0 = sn2 * ia2 + cs2 * ib2;
-        for (let y = y0; y < y1; y++) {
-          const dy = y + 0.5 - cy;
-          const Cc = dy * dy * qc0 - 1, B = dy * qb, disc = B * B - 4 * qa * Cc;
-          if (disc <= 0) continue;
-          const sq = Math.sqrt(disc), inv2 = 0.5 / qa;
-          let x0 = Math.ceil(cx + (-B - sq) * inv2 - 0.5), x1 = Math.ceil(cx + (-B + sq) * inv2 - 0.5);
-          if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
-          if (x1 <= x0) continue;
-          const ro = y * S;
-          sw += rowW[ro + x1] - rowW[ro + x0];
-          sTr += rowWTr[ro + x1] - rowWTr[ro + x0]; sTg += rowWTg[ro + x1] - rowWTg[ro + x0]; sTb += rowWTb[ro + x1] - rowWTb[ro + x0];
-          sC2 += rowWC2[ro + x1] - rowWC2[ro + x0]; sTC += rowWTC[ro + x1] - rowWTC[ro + x0];
-        }
-      }
-      if (sw <= 0) { out.r = out.g = out.b = 0; return 0; }
-      let qr = Math.round(sTr / sw), qg = Math.round(sTg / sw), qb = Math.round(sTb / sw);
-      if (qr < 0) qr = 0; else if (qr > 255) qr = 255;
-      if (qg < 0) qg = 0; else if (qg > 255) qg = 255;
-      if (qb < 0) qb = 0; else if (qb > 255) qb = 255;
-      out.r = qr; out.g = qg; out.b = qb;
-      return 2 * sTC - sC2 - 2 * (qr * sTr + qg * sTg + qb * sTb) + sw * (qr * qr + qg * qg + qb * qb);
-    }
-    function geoApplyColor(j, r, g, b) {
-      const type = G.type[j], cx = G.cx[j], cy = G.cy[j], a = G.a[j], b2 = G.b[j], cs = G.cs[j], sn = G.sn[j];
-      const y0 = G.y0[j], y1 = G.y1[j];
-      for (let y = y0; y < y1; y++) {
-        let x0, x1;
-        if (type === 0) {
-          const e1x = a * cs, e1y = a * sn, e2x = -b2 * sn, e2y = b2 * cs;
-          const px0 = cx + e1x + e2x, py0 = cy + e1y + e2y;
-          const px1 = cx + e1x - e2x, py1 = cy + e1y - e2y;
-          const px2 = cx - e1x - e2x, py2 = cy - e1y - e2y;
-          const px3 = cx - e1x + e2x, py3 = cy - e1y + e2y;
-          const yc = y + 0.5; let xl = 1e9, xr = -1e9;
-          if ((py0 <= yc && yc < py1) || (py1 <= yc && yc < py0)) { const x = px0 + (yc - py0) * (px1 - px0) / (py1 - py0); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py1 <= yc && yc < py2) || (py2 <= yc && yc < py1)) { const x = px1 + (yc - py1) * (px2 - px1) / (py2 - py1); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py2 <= yc && yc < py3) || (py3 <= yc && yc < py2)) { const x = px2 + (yc - py2) * (px3 - px2) / (py3 - py2); if (x < xl) xl = x; if (x > xr) xr = x; }
-          if ((py3 <= yc && yc < py0) || (py0 <= yc && yc < py3)) { const x = px3 + (yc - py3) * (px0 - px3) / (py0 - py3); if (x < xl) xl = x; if (x > xr) xr = x; }
-          x0 = Math.ceil(xl - 0.5); x1 = Math.ceil(xr - 0.5);
-        } else {
-          const ia2 = 1 / (a * a), ib2 = 1 / (b2 * b2), cs2 = cs * cs, sn2 = sn * sn;
-          const qa = cs2 * ia2 + sn2 * ib2, qb = 2 * cs * sn * (ia2 - ib2), qc0 = sn2 * ia2 + cs2 * ib2;
-          const dy = y + 0.5 - cy;
-          const Cc = dy * dy * qc0 - 1, B = dy * qb, disc = B * B - 4 * qa * Cc;
-          if (disc <= 0) continue;
-          const sq = Math.sqrt(disc), inv2 = 0.5 / qa;
-          x0 = Math.ceil(cx + (-B - sq) * inv2 - 0.5); x1 = Math.ceil(cx + (-B + sq) * inv2 - 0.5);
-        }
-        if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
-        if (x1 > x0) {
-          const ro = y * W;
-          Cr.fill(r, ro + x0, ro + x1); Cg.fill(g, ro + x0, ro + x1); Cb.fill(b, ro + x0, ro + x1);
-        }
-      }
-    }
-
-    for (let i = 0; i < nShapes; i++) {
-      const p = i / Math.max(1, nShapes - 1);
-      const sched = Math.max(2.0, maxSide * Math.pow(1 - p, schPow));
-      const top = topErrColorW(Tr, Tg, Tb, Cr, Cg, Cb, w, 160, 36);
-      if (top.length === 0) return;
-      fillCandidates(rng, W, H, sched, top, X0, Y0, X1, Y1, EP.candScale);
-
-      SBG.fill(0);
-      let bestK = -1, bestGain = 0, br = 0, bg = 0, bb = 0;
-      for (let j = 0; j < N; j++) {
-        const xa = X0[j], ya = Y0[j], xb = X1[j], yb = Y1[j];
-        const g = rectGain(xa, ya, xb, yb);
-        if (g < bestGain) { bestGain = g; bestK = j; br = RC.r; bg = RC.g; bb = RC.b; }
-        if (!noVar) addTopBox(SBX, SBY, SBW, SBH, SBG, SEEDS, xa, ya, xb, yb, g);
-      }
-      let winGeo = -1, winGeoGain = 0, wgr = 0, wgg = 0, wgb = 0;
-      if (G) {
-        fillGeo(rng, W, H, sched, top, G, EP.strokes, EP.ellipses);
-        for (let j = 0; j < G.n; j++) {
-          const g = geoRowsColor(j);
-          if (g < winGeoGain) { winGeoGain = g; winGeo = j; wgr = out.r; wgg = out.g; wgb = out.b; }
-        }
-      }
-      if (bestK < 0 || bestGain >= -0.25) return;
-
-      let winner = 0, winGain = bestGain, wr = br, wg = bg, wb = bb, winBox = -1;
-      if (winGeoGain < winGain - 0.25) { winGain = winGeoGain; wr = wgr; wg = wgg; wb = wgb; winner = 3; }
-
-      if (!noVar) {
-        RBG.fill(0);
-        let nRef = 0;
-        for (let s = 0; s < SEEDS; s++) {
-          if (SBG[s] >= 0) break;
-          box[0] = SBX[s]; box[1] = SBY[s]; box[2] = SBW[s]; box[3] = SBH[s];
-          let dup = false;
-          for (let q = 0; q < nRef; q++) {
-            if (RBX[q] === box[0] && RBY[q] === box[1] && RBW[q] === box[2] && RBH[q] === box[3]) { dup = true; break; }
-          }
-          if (dup) continue;
-          if (nRef >= K && SBG[s] >= RBG[K - 1]) continue;
-          const g = refineBox(box);
-          if (nRef >= K && g >= RBG[K - 1]) continue;
-          let pos = nRef < K ? nRef++ : K - 1;
-          while (pos > 0 && g < RBG[pos - 1]) {
-            RBG[pos] = RBG[pos - 1]; RBX[pos] = RBX[pos - 1]; RBY[pos] = RBY[pos - 1]; RBW[pos] = RBW[pos - 1]; RBH[pos] = RBH[pos - 1];
-            RBR[pos] = RBR[pos - 1]; RBGc[pos] = RBGc[pos - 1]; RBB[pos] = RBB[pos - 1];
-            pos--;
-          }
-          RBG[pos] = g; RBX[pos] = box[0]; RBY[pos] = box[1]; RBW[pos] = box[2]; RBH[pos] = box[3];
-          RBR[pos] = RC.r; RBGc[pos] = RC.g; RBB[pos] = RC.b;
-        }
-        for (let q = 0; q < nRef; q++) if (RBG[q] < winGain - 1e-7) { winGain = RBG[q]; wr = RBR[q]; wg = RBGc[q]; wb = RBB[q]; winBox = q; winner = 1; }
-        let winVar = null, winVarQ = 0, winVarGain = winGain, wvr = 0, wvg = 0, wvb = 0;
-        for (let q = 0; q < nRef && q < K; q++) {
-          if (RBG[q] >= 0) break;
-          const bx = RBX[q], by = RBY[q], bw = RBW[q] - bx, bh = RBH[q] - by;
-          for (let vi = 0; vi < maxVar; vi++) {
-            const v = VARIANTS[vi];
-            if (v.k === 2) continue;
-            const g = scoreVar(v, bx, by, bw, bh);
-            if (g < winVarGain - 0.25) { winVarGain = g; winVar = v; winVarQ = q; wvr = out.r; wvg = out.g; wvb = out.b; }
-          }
-        }
-        if (winVar && winVarGain < winGain - 0.25) {
-          const bx = RBX[winVarQ], by = RBY[winVarQ], bw = RBW[winVarQ] - bx, bh = RBH[winVarQ] - by;
-          applyVar(winVar, bx, by, bw, bh, wvr, wvg, wvb);
-          updateState(by, by + bh, bx);
-          yield {
-            kind: winVar.k, x0: bx, y0: by, x1: bx + bw, y1: by + bh, fx: winVar.fx, fy: winVar.fy,
-            rot: 0, cb: winVar.cb, r: wvr, g: wvg, b: wvb, _v: winVar,
-          };
-          continue;
-        }
-      }
-      if (winner === 3) {
-        geoApplyColor(winGeo, wr, wg, wb);
-        updateState(G.y0[winGeo], G.y1[winGeo], Math.max(0, Math.floor(G.cx[winGeo] - G.a[winGeo] - G.b[winGeo] - 1)));
-        const rotDeg = Math.round(Math.atan2(G.sn[winGeo], G.cs[winGeo]) * 180 / Math.PI);
-        yield {
-          geo: G.type[winGeo] === 0 ? 1 : 2, kind: G.type[winGeo] === 0 ? 2 : 3, rot: rotDeg,
-          cx: G.cx[winGeo], cy: G.cy[winGeo], ha: G.a[winGeo], hb: G.b[winGeo],
-          r: wr, g: wg, b: wb,
-        };
-        continue;
-      }
-      let bx0, by0, bx1, by1;
-      if (winner === 1 && winBox >= 0) {
-        bx0 = RBX[winBox]; by0 = RBY[winBox]; bx1 = RBW[winBox]; by1 = RBH[winBox];
-      } else { bx0 = X0[bestK]; by0 = Y0[bestK]; bx1 = X1[bestK]; by1 = Y1[bestK]; wr = br; wg = bg; wb = bb; }
-      for (let y = by0; y < by1; y++) {
-        const ro = y * W;
-        Cr.fill(wr, ro + bx0, ro + bx1); Cg.fill(wg, ro + bx0, ro + bx1); Cb.fill(wb, ro + bx0, ro + bx1);
-      }
-      updateState(by0, by1, bx0);
-      yield { kind: 2, x0: bx0, y0: by0, x1: bx1, y1: by1, fx: 1, fy: 1, rot: 0, cb: [0, 0, 1, 1], r: wr, g: wg, b: wb };
-    }
+    yield* paintCore(Tr, Tg, Tb, W, H, opts, false);
   }
 
   // -------------------------------------------------------------------------
@@ -1621,6 +1285,7 @@ const FRL_CORE = (() => {
       const s = shapes[i];
       const r = Math.round(s.r), g = Math.round(s.g), b = Math.round(s.b);
       const rgb = hex2(r) + hex2(g) + hex2(b);
+      const op = s.op === undefined ? 255 : clamp(Math.round(s.op), 0, 255);
       if (s.geo) {
         const meta = SHAPE_BY_K.get(s.geo === 1 ? 2 : 3);
         if (meta) {
@@ -1633,7 +1298,7 @@ const FRL_CORE = (() => {
           const cy = Math.round((s.cy - H / 2) * unit - (dx * sn + dy * cs));
           const sw = Math.max(1, Math.round((fw * 50) / meta.tw));
           const sh = Math.max(1, Math.round((fh * 50) / meta.th));
-          lines.push(encodeShape(meta.hex, cx, cy, sw, sh, rot, rgb));
+          lines.push(encodeShape(meta.hex, cx, cy, sw, sh, rot, rgb, op));
         }
         continue;
       }
@@ -1649,7 +1314,7 @@ const FRL_CORE = (() => {
       const fx = s.fx < 0 ? -1 : 1, fy = s.fy < 0 ? -1 : 1;
       const sw = Math.max(1, Math.round((fw * 50) / meta.tw)) * fx;
       const sh = Math.max(1, Math.round((fh * 50) / meta.th)) * fy;
-      lines.push(encodeShape(meta.hex, cx, cy, sw, sh, s.rot || 0, rgb));
+      lines.push(encodeShape(meta.hex, cx, cy, sw, sh, s.rot || 0, rgb, op));
     }
     return lines;
   }
@@ -1677,7 +1342,6 @@ const FRL_CORE = (() => {
   };
 })();
 if (typeof module !== "undefined" && module.exports) module.exports = FRL_CORE;
-
 </script>
 <script>
 (() => {
@@ -2005,7 +1669,7 @@ if (typeof module !== "undefined" && module.exports) module.exports = FRL_CORE;
         const opts = { shapes: nShapes, seed, effort };
         const gen = mode === "color"
           ? paintColor(g.data, g.W, g.H, opts)
-          : paintGray(g.data, g.W, g.H, Object.assign({ binary: true }, opts));
+          : paintGray(g.data, g.W, g.H, opts);
         const plate = mode === "bw" ? 255 : null;
         const t0 = performance.now();
         const shapes = [];
