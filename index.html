@@ -199,7 +199,7 @@
     <div>
       <div class="kicker">FR Legends · Body livery maker</div>
       <h1>Picture in. <span>Livery code out.</span></h1>
-      <p class="sub">Drop any image and get a paste-ready Body code that redraws it with FR Legends' own shapes: smooth rotated ellipses, rotated rectangles and translucent layers fitted at sub-cell precision. The built-in preview is drawn from the finished code with the game's texture scaling, so what you see is what the game imports.</p>
+      <p class="sub">Drop any image and get a paste-ready Body code that redraws it with FR Legends' own shapes: smooth rotated ellipses, rotated rectangles and translucent layers fitted at sub-cell precision, plus local detail refits where the picture is busiest (eyes, mouth, hands, fine texture) so small features stay crisp instead of being averaged away. The built-in preview is drawn from the finished code with the game's texture scaling, so what you see is what the game imports.</p>
     </div>
     <div class="privacy"><i></i> Runs offline in this tab · nothing is uploaded</div>
   </header>
@@ -248,7 +248,7 @@
           </label>
           <label class="wide check"><input id="cropEdges" type="checkbox" checked><span>Crop edges <span class="subnote">hide empty strips around non-square pictures</span></span></label>
         </div>
-        <p class="hint"><b>Layers</b> overrides the Quality button — pick any total up to 1,300 (1 plate + up to 1,299 shapes). Clicking Lite / Standard / HD puts it back to 401 / 751 / 1299. <b>Detail grid</b> is the working resolution (long side, in cells); higher keeps finer lines and edges for the same layer count. <b>Shape effort</b> (10–200) is how hard each shape tries — more candidate ellipses and rotated rectangles, finer edge fitting and polish passes, at the cost of time. <b>Crop edges</b> shrinks the white backing plate to the picture, so a non-square image doesn't get empty strips. <b>Seed</b> changes the random search; same seed = same code.</p>
+        <p class="hint"><b>Layers</b> overrides the Quality button — pick any total up to 1,300 (1 plate + up to 1,299 shapes). Clicking Lite / Standard / HD puts it back to 401 / 751 / 1299. <b>Detail grid</b> is the working resolution (long side, in cells); higher keeps finer lines and edges for the same layer count. <b>Shape effort</b> (10–200) is how hard each shape tries — more candidate ellipses and rotated rectangles, finer edge fitting and polish passes, at the cost of time. About an eighth of the layers is always reserved for local detail refits: when a face is found, they rebuild the eyes, mouth and face area with crisp opaque shapes; other pictures get their busiest textured areas refitted instead. <b>Crop edges</b> shrinks the white backing plate to the picture, so a non-square image doesn't get empty strips. <b>Seed</b> changes the random search; same seed = same code.</p>
       </details>
 
       <div class="steps">
@@ -791,6 +791,500 @@ const FRL_CORE = (() => {
   // The search works on prefix sums of the weighted error, so scoring any
   // rectangle or ellipse costs a few lookups per row instead of per pixel.
   // -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Detail windows: local greedy refinement used after the global pass.
+  // A window is repainted in place with opaque rect/ellipse shapes chosen
+  // from local colour-cluster components, residual-growing regions and
+  // residual-weighted random proposals, scored by exact squared-error gain.
+  // This is a JS port of the Python `pool2_window` prototype that produced
+  // the crisp reference result.
+  // -------------------------------------------------------------------------
+  const WG_OFFS = [[0, 0], [0.5, 0], [-0.5, 0], [0, 0.5], [0, -0.5]];
+  const WG_ANGS = [0, Math.PI / 6, Math.PI / 3, Math.PI / 2, (2 * Math.PI) / 3, (5 * Math.PI) / 6];
+  const WG_PI12 = Math.PI / 12;
+  // When true, shapes are clipped to the window instead of being rejected
+  // when they stick out of it.
+  let wgClip = false;
+  const wgNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
+  // Median-cut palette over every pixel of the window (same as pool2).
+  function wgMedianCut(tR, tG, tB, n, K) {
+    let boxes = [new Int32Array(n)];
+    for (let i = 0; i < n; i++) boxes[0][i] = i;
+    while (boxes.length < K) {
+      let bi = -1, bs = -1, bch = 0;
+      for (let i = 0; i < boxes.length; i++) {
+        const b = boxes[i];
+        if (b.length < 2) continue;
+        let r0 = 1e9, r1 = -1e9, g0 = 1e9, g1 = -1e9, b0 = 1e9, b1 = -1e9;
+        for (let j = 0; j < b.length; j++) {
+          const p = b[j], r = tR[p], g = tG[p], bl = tB[p];
+          if (r < r0) r0 = r; if (r > r1) r1 = r;
+          if (g < g0) g0 = g; if (g > g1) g1 = g;
+          if (bl < b0) b0 = bl; if (bl > b1) b1 = bl;
+        }
+        const rr = r1 - r0, gg = g1 - g0, bb2 = b1 - b0;
+        let mx = rr, ch = 0;
+        if (gg > mx) { mx = gg; ch = 1; }
+        if (bb2 > mx) { mx = bb2; ch = 2; }
+        const sc = mx * b.length;
+        if (sc > bs) { bs = sc; bi = i; bch = ch; }
+      }
+      if (bi < 0) break;
+      const b = boxes.splice(bi, 1)[0];
+      const chArr = bch === 0 ? tR : bch === 1 ? tG : tB;
+      const arr = Array.from(b);
+      arr.sort((p, q) => chArr[p] - chArr[q]);
+      const half = arr.length >> 1;
+      boxes.push(Int32Array.from(arr.slice(0, half)), Int32Array.from(arr.slice(half)));
+    }
+    const cr = [], cg = [], cb = [];
+    for (const b of boxes) {
+      if (b.length === 0) continue;
+      let sr = 0, sg = 0, sb = 0;
+      for (let j = 0; j < b.length; j++) { const p = b[j]; sr += tR[p]; sg += tG[p]; sb += tB[p]; }
+      cr.push(sr / b.length); cg.push(sg / b.length); cb.push(sb / b.length);
+    }
+    return { K: cr.length, cr, cg, cb };
+  }
+
+  // Label the 4-connected component of `mask` containing (sx, sy).
+  // Writes masked pixel indices into outPix and returns its size.
+  function wgLabelComp(mask, w, h, sx, sy, lab, stack, outPix, stamp) {
+    let top = 0, cnt = 0;
+    const start = sy * w + sx;
+    lab[start] = stamp; stack[top++] = start;
+    while (top > 0) {
+      const i = stack[--top];
+      outPix[cnt++] = i;
+      const x = i % w, y = (i - x) / w;
+      if (x > 0 && mask[i - 1] && lab[i - 1] !== stamp) { lab[i - 1] = stamp; stack[top++] = i - 1; }
+      if (x < w - 1 && mask[i + 1] && lab[i + 1] !== stamp) { lab[i + 1] = stamp; stack[top++] = i + 1; }
+      if (y > 0 && mask[i - w] && lab[i - w] !== stamp) { lab[i - w] = stamp; stack[top++] = i - w; }
+      if (y < h - 1 && mask[i + w] && lab[i + w] !== stamp) { lab[i + w] = stamp; stack[top++] = i + w; }
+    }
+    return cnt;
+  }
+
+  // Weighted F1 fit of a rect / ellipse to regBuf (0/1 mask on the w*h grid).
+  // Only the region's own pixels are tested against each trial primitive;
+  // the primitive area is analytic, which keeps the brute-force search cheap.
+  // Returns {typ,cx,cy,A,B,th,score} in out or false.
+  function wgFitF1(regBuf, weights, w, h, capA, capB, angs, out) {
+    let bx0 = w, bx1 = -1, by0 = h, by1 = -1;
+    for (let y = 0; y < h; y++) {
+      const ro = y * w;
+      for (let x = 0; x < w; x++) if (regBuf[ro + x]) {
+        if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
+      }
+    }
+    if (bx1 < 0) return false;
+    const npx = (bx1 - bx0 + 1) * (by1 - by0 + 1);
+    const px = new Float32Array(npx), py = new Float32Array(npx), pw = new Float32Array(npx);
+    let np = 0, ws = 0, cxs = 0, cys = 0;
+    for (let y = by0; y <= by1; y++) {
+      const ro = y * w;
+      for (let x = bx0; x <= bx1; x++) if (regBuf[ro + x]) {
+        const wt = weights[ro + x];
+        px[np] = x + 0.5; py[np] = y + 0.5; pw[np] = wt; np++;
+        ws += wt; cxs += wt * (x + 0.5); cys += wt * (y + 0.5);
+      }
+    }
+    if (ws <= 0) ws = 1;
+    const cxm = cxs / ws, cym = cys / ws;
+    let cxx = 0, cyy = 0, cxy = 0;
+    for (let k = 0; k < np; k++) {
+      const dx = px[k] - cxm, dy = py[k] - cym, ww = pw[k] / ws;
+      cxx += ww * dx * dx; cyy += ww * dy * dy; cxy += ww * dx * dy;
+    }
+    const tr = cxx + cyy, det = Math.max(0, cxx * cyy - cxy * cxy);
+    const disc = Math.sqrt(Math.max(0, tr * tr / 4 - det));
+    const l1 = tr / 2 + disc, l2 = Math.max(0.005, tr / 2 - disc);
+    const th0 = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+    const ths = [th0];
+    const thq = Math.round(th0 / WG_PI12) * WG_PI12;
+    if (Math.abs(thq - th0) > 1e-9) ths.push(thq);
+    if (angs) for (let i = 0; i < angs.length; i++) {
+      let dup = false;
+      for (let j = 0; j < ths.length; j++) if (Math.abs(angs[i] - ths[j]) < 1e-9) { dup = true; break; }
+      if (!dup) ths.push(angs[i]);
+    }
+    const SC = [0.75, 0.88, 1.0, 1.12];
+    const DA = [1, 1.12, 0.9], DB = [1, 0.9, 1.12];
+    // Stage 1: rank every (typ, th, scale, aspect) at the centroid offset only.
+    // Stage 2: try the 5 sub-pixel offsets on the best few configs.
+    const nCfg = 2 * ths.length * 12;
+    const cScore = new Float32Array(nCfg);
+    let best = -1, bTyp = 0, bCx = 0, bCy = 0, bA = 0, bB = 0, bTh = 0;
+    let ci = 0;
+    for (let typ = 0; typ < 2; typ++) {
+      const A0 = typ === 1 ? Math.sqrt(2 * l1) : Math.sqrt(3 * l1);
+      const B0 = typ === 1 ? Math.sqrt(2 * l2) : Math.sqrt(3 * l2);
+      for (let ti = 0; ti < ths.length; ti++) {
+        const th = ths[ti], c = Math.cos(th), s = Math.sin(th);
+        for (let si = 0; si < 4; si++) {
+          for (let di = 0; di < 3; di++, ci++) {
+            let A = Math.min(capA, Math.max(0.42, A0 * SC[si] * DA[di]));
+            let B = Math.min(capB, Math.max(0.42, B0 * SC[si] * DB[di]));
+            if (A < B) { const t = A; A = B; B = t; }
+            const ia2 = 1 / (A * A), ib2 = 1 / (B * B);
+            const pArea = typ === 1 ? Math.PI * A * B : 4 * A * B;
+            let ni = 0, iw = 0;
+            if (typ === 0) {
+              for (let k = 0; k < np; k++) {
+                const dx = px[k] - cxm, dy = py[k] - cym;
+                const u = dx * c + dy * s, v = -dx * s + dy * c;
+                if (u >= -A && u <= A && v >= -B && v <= B) { ni++; iw += pw[k]; }
+              }
+            } else {
+              for (let k = 0; k < np; k++) {
+                const dx = px[k] - cxm, dy = py[k] - cym;
+                const u = dx * c + dy * s, v = -dx * s + dy * c;
+                if (u * u * ia2 + v * v * ib2 <= 1.0) { ni++; iw += pw[k]; }
+              }
+            }
+            if (ni <= 0) continue;
+            let prec = ni / pArea; if (prec > 1) prec = 1;
+            const rec = ni / np;
+            const f1 = (2 * prec * rec) / Math.max(1e-9, prec + rec);
+            const score = f1 * (0.6 + 0.4 * (iw / ws));
+            cScore[ci] = score;
+            if (score > best) { best = score; bTyp = typ; bCx = cxm; bCy = cym; bA = A; bB = B; bTh = th; }
+          }
+        }
+      }
+    }
+    // top-3 configs by stage-1 score
+    const TOPC = 3;
+    const topIdx = [-1, -1, -1], topSc = [-1, -1, -1];
+    for (let j = 0; j < nCfg; j++) {
+      const sc = cScore[j];
+      if (sc <= 0) continue;
+      if (sc > topSc[0]) { topSc[2] = topSc[1]; topIdx[2] = topIdx[1]; topSc[1] = topSc[0]; topIdx[1] = topIdx[0]; topSc[0] = sc; topIdx[0] = j; }
+      else if (sc > topSc[1]) { topSc[2] = topSc[1]; topIdx[2] = topIdx[1]; topSc[1] = sc; topIdx[1] = j; }
+      else if (sc > topSc[2]) { topSc[2] = sc; topIdx[2] = j; }
+    }
+    for (let q = 0; q < TOPC; q++) {
+      const idx = topIdx[q];
+      if (idx < 0) break;
+      const typ = (idx / (ths.length * 12)) | 0;
+      const rem = idx - typ * ths.length * 12;
+      const ti = (rem / 12) | 0, sd = rem - ti * 12, si = (sd / 3) | 0, di = sd - si * 3;
+      const th = ths[ti], c = Math.cos(th), s = Math.sin(th);
+      const A0 = typ === 1 ? Math.sqrt(2 * l1) : Math.sqrt(3 * l1);
+      const B0 = typ === 1 ? Math.sqrt(2 * l2) : Math.sqrt(3 * l2);
+      let A = Math.min(capA, Math.max(0.42, A0 * SC[si] * DA[di]));
+      let B = Math.min(capB, Math.max(0.42, B0 * SC[si] * DB[di]));
+      if (A < B) { const t = A; A = B; B = t; }
+      const ia2 = 1 / (A * A), ib2 = 1 / (B * B);
+      const pArea = typ === 1 ? Math.PI * A * B : 4 * A * B;
+      for (let oi = 1; oi < 5; oi++) {
+        const cx = cxm + WG_OFFS[oi][0], cy = cym + WG_OFFS[oi][1];
+        let ni = 0, iw = 0;
+        if (typ === 0) {
+          for (let k = 0; k < np; k++) {
+            const dx = px[k] - cx, dy = py[k] - cy;
+            const u = dx * c + dy * s, v = -dx * s + dy * c;
+            if (u >= -A && u <= A && v >= -B && v <= B) { ni++; iw += pw[k]; }
+          }
+        } else {
+          for (let k = 0; k < np; k++) {
+            const dx = px[k] - cx, dy = py[k] - cy;
+            const u = dx * c + dy * s, v = -dx * s + dy * c;
+            if (u * u * ia2 + v * v * ib2 <= 1.0) { ni++; iw += pw[k]; }
+          }
+        }
+        if (ni <= 0) continue;
+        let prec = ni / pArea; if (prec > 1) prec = 1;
+        const rec = ni / np;
+        const f1 = (2 * prec * rec) / Math.max(1e-9, prec + rec);
+        const score = f1 * (0.6 + 0.4 * (iw / ws));
+        if (score > best) { best = score; bTyp = typ; bCx = cx; bCy = cy; bA = A; bB = B; bTh = th; }
+      }
+    }
+    if (best < 0) return false;
+    out.typ = bTyp; out.cx = bCx; out.cy = bCy; out.A = bA; out.B = bB; out.th = bTh; out.score = best;
+    return true;
+  }
+
+  // Exact SSE gain of painting primitive (typ,cx,cy,A,B,th) with its mean
+  // target colour. Returns gain (or -1 when the shape leaves the window).
+  function wgGain(tR, tG, tB, cR, cG, cB, w, h, typ, cx, cy, A, B, th, colOut) {
+    const c = Math.cos(th), s = Math.sin(th), ac = Math.abs(c), as = Math.abs(s);
+    let rx, ry;
+    if (typ === 0) { rx = A * ac + B * as; ry = A * as + B * ac; }
+    else { rx = Math.sqrt(A * A * c * c + B * B * s * s); ry = Math.sqrt(A * A * s * s + B * B * c * c); }
+    if (!wgClip && (cx - rx < -1e-9 || cx + rx > w + 1e-9 || cy - ry < -1e-9 || cy + ry > h + 1e-9)) return -1;
+    const x0 = Math.max(0, Math.floor(cx - rx - 0.5)), x1 = Math.min(w, Math.ceil(cx + rx + 0.5));
+    const y0 = Math.max(0, Math.floor(cy - ry - 0.5)), y1 = Math.min(h, Math.ceil(cy + ry + 0.5));
+    if (x1 <= x0 || y1 <= y0) return -1;
+    const ia2 = 1 / (A * A), ib2 = 1 / (B * B);
+    let n = 0, sr = 0, sg = 0, sb = 0, oldE = 0, t2 = 0;
+    for (let y = y0; y < y1; y++) {
+      const dy = y + 0.5 - cy, ro = y * w;
+      for (let x = x0; x < x1; x++) {
+        const dx = x + 0.5 - cx;
+        const u = dx * c + dy * s, v = -dx * s + dy * c;
+        let inside;
+        if (typ === 0) inside = u >= -A && u <= A && v >= -B && v <= B;
+        else inside = u * u * ia2 + v * v * ib2 <= 1.0;
+        if (!inside) continue;
+        const i = ro + x, vr = tR[i], vg = tG[i], vb = tB[i], dr = vr - cR[i], dg = vg - cG[i], db = vb - cB[i];
+        n++; sr += vr; sg += vg; sb += vb;
+        oldE += dr * dr + dg * dg + db * db;
+        t2 += vr * vr + vg * vg + vb * vb;
+      }
+    }
+    if (n <= 0) return -1;
+    if (colOut) { colOut[0] = sr / n; colOut[1] = sg / n; colOut[2] = sb / n; }
+    return oldE - t2 + (sr * sr + sg * sg + sb * sb) / n;
+  }
+
+  function wgPaint(tR, tG, tB, cR, cG, cB, w, h, typ, cx, cy, A, B, th, mr, mg, mb) {
+    const c = Math.cos(th), s = Math.sin(th), ac = Math.abs(c), as = Math.abs(s);
+    let rx, ry;
+    if (typ === 0) { rx = A * ac + B * as; ry = A * as + B * ac; }
+    else { rx = Math.sqrt(A * A * c * c + B * B * s * s); ry = Math.sqrt(A * A * s * s + B * B * c * c); }
+    const x0 = Math.max(0, Math.floor(cx - rx - 0.5)), x1 = Math.min(w, Math.ceil(cx + rx + 0.5));
+    const y0 = Math.max(0, Math.floor(cy - ry - 0.5)), y1 = Math.min(h, Math.ceil(cy + ry + 0.5));
+    const ia2 = 1 / (A * A), ib2 = 1 / (B * B);
+    for (let y = y0; y < y1; y++) {
+      const dy = y + 0.5 - cy, ro = y * w;
+      for (let x = x0; x < x1; x++) {
+        const dx = x + 0.5 - cx;
+        const u = dx * c + dy * s, v = -dx * s + dy * c;
+        let inside;
+        if (typ === 0) inside = u >= -A && u <= A && v >= -B && v <= B;
+        else inside = u * u * ia2 + v * v * ib2 <= 1.0;
+        if (!inside) continue;
+        const i = ro + x;
+        cR[i] = mr; cG[i] = mg; cB[i] = mb;
+      }
+    }
+  }
+
+  // Local hill-climb of (typ,cx,cy,A,B,th) on exact SSE gain.
+  function wgPolish(tR, tG, tB, cR, cG, cB, w, h, st, capA, capB) {
+    let typ = st.typ, cx = st.cx, cy = st.cy, A = st.A, B = st.B, th = st.th;
+    const col = [0, 0, 0];
+    const g0 = wgGain(tR, tG, tB, cR, cG, cB, w, h, typ, cx, cy, A, B, th, col);
+    if (g0 < 0) return null;
+    let bg = g0, bcol = [col[0], col[1], col[2]];
+    let sp = 0.6;
+    for (let rnd = 0; rnd < 3; rnd++) {
+      for (let it = 0; it < 5; it++) {
+        let moved = false;
+        for (let k = 0; k < 10; k++) {
+          let tcx = cx, tcy = cy, tA = A, tB = B, tth = th;
+          if (k === 0) tcx += sp; else if (k === 1) tcx -= sp;
+          else if (k === 2) tcy += sp; else if (k === 3) tcy -= sp;
+          else if (k === 4) tA *= 1.1; else if (k === 5) tA *= 0.91;
+          else if (k === 6) tB *= 1.1; else if (k === 7) tB *= 0.91;
+          else if (k === 8) tth += 0.13; else tth -= 0.13;
+          tA = Math.min(capA, Math.max(0.42, tA)); tB = Math.min(capB, Math.max(0.42, tB));
+          const r = wgGain(tR, tG, tB, cR, cG, cB, w, h, typ, tcx, tcy, tA, tB, tth, col);
+          if (r > bg * 1.0000001 + 1e-6) {
+            bg = r; bcol[0] = col[0]; bcol[1] = col[1]; bcol[2] = col[2];
+            cx = tcx; cy = tcy; A = tA; B = tB; th = tth; moved = true;
+          }
+        }
+        if (!moved) {
+          sp *= 0.5;
+          if (sp < 0.15) break;
+        }
+      }
+    }
+    const otyp = typ === 0 ? 1 : 0;
+    const r = wgGain(tR, tG, tB, cR, cG, cB, w, h, otyp, cx, cy, A, B, th, col);
+    if (r > bg * 1.001 + 1e-6) { bg = r; typ = otyp; bcol[0] = col[0]; bcol[1] = col[1]; bcol[2] = col[2]; }
+    return { gain: bg, typ, cx, cy, A, B, th, col: bcol };
+  }
+
+  // Pool-based local greedy window painter (opaque shapes, exact pixel SSE).
+  function wgRunWindow(shapes, Tr, Tg, Tb, Cr, Cg, Cb, W, H, x0, y0, x1, y1, quota, rng, consts) {
+    const prof = consts.prof || null;
+    const tStart = prof ? wgNow() : 0;
+    const w = x1 - x0, h = y1 - y0, wn = w * h;
+    wgClip = consts.clip === true;
+    const cf = consts.capFrac === undefined ? 0 : consts.capFrac;
+    const capA = cf > 0 ? w * cf : consts.capA, capB = cf > 0 ? h * cf : consts.capB;
+    const K = consts.K, RAND_N = consts.RAND_N, minGain = consts.minGain;
+    const tR = new Float32Array(wn), tG = new Float32Array(wn), tB = new Float32Array(wn);
+    const cR = new Float32Array(wn), cG = new Float32Array(wn), cB = new Float32Array(wn);
+    for (let y = 0; y < h; y++) {
+      const src = (y0 + y) * W + x0, dst = y * w;
+      for (let x = 0; x < w; x++) {
+        tR[dst + x] = Tr[src + x]; tG[dst + x] = Tg[src + x]; tB[dst + x] = Tb[src + x];
+        cR[dst + x] = Cr[src + x]; cG[dst + x] = Cg[src + x]; cB[dst + x] = Cb[src + x];
+      }
+    }
+    const E = new Float32Array(wn), cdf = new Float64Array(wn), weights = new Float32Array(wn);
+    weights.fill(1);
+    const mask = new Uint8Array(wn), regBuf = new Uint8Array(wn), lab = new Int32Array(wn);
+    const stack = new Int32Array(wn), pixBuf = new Int32Array(wn);
+    const fitOut = {};
+    let stamp = 0;
+    const basePool = [];
+    function pushCand(arr, typ, cx, cy, A, B, th) {
+      if (A < 0.42 || B < 0.42) return;
+      if (A > capA) A = capA; if (B > capB) B = capB;
+      arr.push([typ, cx, cy, A, B, th]);
+    }
+
+    // ---- component pool from a median-cut palette ---------------------------
+    let tp = prof ? wgNow() : 0;
+    const pal = wgMedianCut(tR, tG, tB, wn, K);
+    const labPix = new Int32Array(wn);
+    for (let i = 0; i < wn; i++) {
+      let bi = 0, bd = 1e30;
+      for (let k = 0; k < pal.K; k++) {
+        const dr = tR[i] - pal.cr[k], dg = tG[i] - pal.cg[k], db = tB[i] - pal.cb[k];
+        const d = dr * dr + dg * dg + db * db;
+        if (d < bd) { bd = d; bi = k; }
+      }
+      labPix[i] = bi;
+    }
+    const comps = [];
+    for (let k = 0; k < pal.K; k++) {
+      mask.fill(0);
+      for (let i = 0; i < wn; i++) if (labPix[i] === k) mask[i] = 1;
+      for (let i = 0; i < wn; i++) {
+        if (!mask[i] || lab[i] !== 0) continue;
+        const x = i % w, y = (i - x) / w;
+        const cnt = wgLabelComp(mask, w, h, x, y, lab, stack, pixBuf, ++stamp);
+        if (cnt >= 2) comps.push({ area: cnt, pix: Int32Array.from(pixBuf.subarray(0, cnt)) });
+      }
+    }
+    for (let i = 0; i < wn; i++) if (lab[i] !== 0) lab[i] = 0;
+    comps.sort((a, b) => b.area - a.area);
+    const nComp = Math.min(60, comps.length);
+    for (let ci = 0; ci < nComp; ci++) {
+      const cp = comps[ci];
+      for (let k = 0; k < cp.area; k++) regBuf[cp.pix[k]] = 1;
+      if (wgFitF1(regBuf, weights, w, h, capA, capB, WG_ANGS, fitOut)) {
+        pushCand(basePool, fitOut.typ, fitOut.cx, fitOut.cy, fitOut.A, fitOut.B, fitOut.th);
+        if (fitOut.score < 0.75) pushCand(basePool, fitOut.typ, fitOut.cx, fitOut.cy, fitOut.A * 0.85, fitOut.B * 0.85, fitOut.th);
+      }
+      for (let k = 0; k < cp.area; k++) regBuf[cp.pix[k]] = 0;
+    }
+    if (prof) { prof.comp = (prof.comp || 0) + (wgNow() - tp); prof.nComp = (prof.nComp || 0) + nComp; prof.nBaseC = (prof.nBaseC || 0) + basePool.length; }
+
+    // ---- residual-growth region candidates ---------------------------------
+    function regionCands(arr, nseed, tols) {
+      const tmp = E.slice();
+      for (let s = 0; s < nseed; s++) {
+        let bi = 0, bv = -1;
+        for (let i = 0; i < wn; i++) if (tmp[i] > bv) { bv = tmp[i]; bi = i; }
+        if (bv <= 1) break;
+        const sy = (bi / w) | 0, sx = bi - sy * w;
+        for (let y = Math.max(0, sy - 2); y <= Math.min(h - 1, sy + 2); y++)
+          for (let x = Math.max(0, sx - 2); x <= Math.min(w - 1, sx + 2); x++) tmp[y * w + x] = -1;
+        const sr = tR[bi], sg = tG[bi], sb = tB[bi];
+        for (let i = 0; i < wn; i++) { const e = E[i] > 0 ? E[i] : 0; weights[i] = Math.sqrt(e) + 1e-3; }
+        for (let ti = 0; ti < tols.length; ti++) {
+          const tol = tols[ti];
+          for (let i = 0; i < wn; i++) {
+            const dr = tR[i] - sr, dg = tG[i] - sg, db = tB[i] - sb;
+            mask[i] = (dr * dr + dg * dg + db * db < E[i] * tol) ? 1 : 0;
+          }
+          mask[bi] = 1;
+          const cnt = wgLabelComp(mask, w, h, sx, sy, lab, stack, pixBuf, ++stamp);
+          if (cnt < 1) continue;
+          for (let k = 0; k < cnt; k++) regBuf[pixBuf[k]] = 1;
+          if (wgFitF1(regBuf, weights, w, h, capA, capB, WG_ANGS, fitOut)) {
+            pushCand(arr, fitOut.typ, fitOut.cx, fitOut.cy, fitOut.A, fitOut.B, fitOut.th);
+          }
+          for (let k = 0; k < cnt; k++) regBuf[pixBuf[k]] = 0;
+        }
+      }
+      for (let i = 0; i < wn; i++) weights[i] = 1;
+    }
+
+    // initial residual regions
+    for (let i = 0; i < wn; i++) { const dr = tR[i] - cR[i], dg = tG[i] - cG[i], db = tB[i] - cB[i]; E[i] = dr * dr + dg * dg + db * db; }
+    tp = prof ? wgNow() : 0;
+    regionCands(basePool, 10, [0.6, 1.0, 2.0]);
+    if (prof) { prof.region = (prof.region || 0) + (wgNow() - tp); }
+
+    // ---- greedy commits ----------------------------------------------------
+    const added = [];
+    const col = [0, 0, 0];
+    let dyn = [];
+    const JIT = [[1.08, 1, 0, 0, 0], [0.92, 1, 0, 0, 0], [1, 1.08, 0, 0, 0], [1, 0.92, 0, 0, 0], [1, 1, 0.12, 0, 0], [1, 1, -0.12, 0, 0], [1, 1, 0, 0.7, 0], [1, 1, 0, -0.7, 0], [1, 1, 0, 0, 0.7], [1, 1, 0, 0, 0.7]];
+    const topPolish = consts.polishTop === undefined ? 8 : consts.polishTop;
+    for (let it = 0; it < quota; it++) {
+      let acc = 0;
+      for (let i = 0; i < wn; i++) { const dr = tR[i] - cR[i], dg = tG[i] - cG[i], db = tB[i] - cB[i]; E[i] = dr * dr + dg * dg + db * db; acc += E[i] + 1e-3; cdf[i] = acc; }
+      const fresh = [];
+      tp = prof ? wgNow() : 0;
+      regionCands(fresh, 8, [0.5, 1.0, 1.8, 3.0]);
+      if (prof) { prof.region = (prof.region || 0) + (wgNow() - tp); }
+      const total = cdf[wn - 1];
+      for (let k = 0; k < RAND_N; k++) {
+        const target = rng() * total;
+        let lo = 0, hi = wn - 1;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (cdf[mid] < target) lo = mid + 1; else hi = mid; }
+        const sy = (lo / w) | 0, sx = lo - sy * w;
+        const typ = rng() < 0.5 ? 1 : 0;
+        let A;
+        if (rng() < 0.55) A = Math.min(capA, Math.max(0.5, 0.8 * Math.exp(rng() * Math.log(Math.max(1.5, capA * 0.35) / 0.8))));
+        else A = Math.min(capA, Math.max(0.5, 1.2 * Math.exp(rng() * Math.log(capA / 1.2))));
+        let B = Math.min(capB, Math.max(0.42, A * (0.15 + 0.85 * Math.pow(rng(), 0.8))));
+        if (B > A) { const t = A; A = B; B = t; }
+        const th = rng() * Math.PI;
+        const cx = sx + 0.5 + (rng() - 0.5) * 1.5 * Math.min(A, 6.0);
+        const cy = sy + 0.5 + (rng() - 0.5) * 1.5 * Math.min(B, 5.0);
+        fresh.push([typ, cx, cy, Math.min(capA, A), Math.min(capB, B), th]);
+      }
+      // candidate pool = component/region fits + fresh region candidates + dyn + random
+      const pool = basePool.concat(fresh, dyn);
+      const npool = pool.length;
+      const gains = new Float64Array(npool);
+      const order = [];
+      tp = prof ? wgNow() : 0;
+      for (let j = 0; j < npool; j++) {
+        const q = pool[j];
+        const g = wgGain(tR, tG, tB, cR, cG, cB, w, h, q[0], q[1], q[2], q[3], q[4], q[5], col);
+        if (g > 0) { gains[j] = g; order.push(j); }
+      }
+      if (prof) prof.pool = (prof.pool || 0) + (wgNow() - tp);
+      if (order.length === 0) break;
+      order.sort((a, b) => gains[b] - gains[a]);
+      let pbest = null;
+      const topK = Math.min(order.length, topPolish);
+      tp = prof ? wgNow() : 0;
+      for (let k = 0; k < topK; k++) {
+        const q = pool[order[k]];
+        const res = wgPolish(tR, tG, tB, cR, cG, cB, w, h, { typ: q[0], cx: q[1], cy: q[2], A: q[3], B: q[4], th: q[5] }, capA + 4, capB + 4);
+        if (res && (!pbest || res.gain > pbest.gain)) pbest = res;
+      }
+      if (prof) prof.polish = (prof.polish || 0) + (wgNow() - tp);
+      if (!pbest || pbest.gain < minGain) break;
+      wgPaint(tR, tG, tB, cR, cG, cB, w, h, pbest.typ, pbest.cx, pbest.cy, pbest.A, pbest.B, pbest.th, pbest.col[0], pbest.col[1], pbest.col[2]);
+      dyn.push([pbest.typ, pbest.cx, pbest.cy, pbest.A, pbest.B, pbest.th]);
+      for (let k = 0; k < JIT.length; k++) {
+        const j = JIT[k];
+        pushCand(dyn, pbest.typ, pbest.cx + j[3], pbest.cy + j[4], Math.min(capA + 4, pbest.A * j[0]), Math.min(capB + 4, pbest.B * j[1]), pbest.th + j[2]);
+      }
+      if (dyn.length > 260) dyn = dyn.slice(dyn.length - 260);
+      const rotDeg = (((pbest.th * 180) / Math.PI) % 360 + 360) % 360;
+      const shape = {
+        geo: pbest.typ === 0 ? 1 : 2, kind: pbest.typ === 0 ? 2 : 3, rot: rotDeg,
+        cx: pbest.cx + x0, cy: pbest.cy + y0, ha: pbest.A, hb: pbest.B,
+        r: pbest.col[0], g: pbest.col[1], b: pbest.col[2], op: 255,
+      };
+      shapes.push(shape);
+      added.push(shape);
+    }
+    // write the painted window back to the global canvas
+    for (let y = 0; y < h; y++) {
+      const dst = (y0 + y) * W + x0, src = y * w;
+      for (let x = 0; x < w; x++) { Cr[dst + x] = cR[src + x]; Cg[dst + x] = cG[src + x]; Cb[dst + x] = cB[src + x]; }
+    }
+    if (prof) { prof.total = (prof.total || 0) + (wgNow() - tStart); }
+    return added;
+  }
+
   function* paintCore(Tr, Tg, Tb, W, H, opts, gray) {
     const nShapes = Math.max(0, opts.shapes | 0);
     if (nShapes <= 0) return;
@@ -1122,7 +1616,13 @@ const FRL_CORE = (() => {
     const cTh = new Float64Array(M), cG = new Float64Array(M), cAl = new Float64Array(M);
     const shapes = [];
     let nBad = 0;
-    for (let it = 0; it < nShapes; it++) {
+    // The global pass runs only nGlobal shapes; the schedule still spans the
+    // full nShapes range so this pass is a prefix of the plain v8 run (the
+    // detail windows later replace the tail shapes with local refits).
+    const useDetail = !gray && opts.detail !== false && nShapes >= 24;
+    const reserve = useDetail ? Math.min(nShapes - 1, Math.round(nShapes * (opts.reserveFrac === undefined ? 0.125 : +opts.reserveFrac))) : 0;
+    const nGlobal = nShapes - reserve;
+    for (let it = 0; it < nGlobal; it++) {
       const p = it / Math.max(1, nShapes - 1);
       const sched = Math.max(sminFloor, S0 * Math.pow(Math.max(0, 1 - p), schPow));
       if (topList.length === 0 || it % 6 === 0 || it === 1) rebuildTop();
@@ -1220,6 +1720,387 @@ const FRL_CORE = (() => {
       };
       shapes.push(shape);
       yield shape;
+    }
+
+    // ---- detail windows (colour only) ---------------------------------------
+    // The reserved share of the shape budget is spent on local refits of a
+    // few detail-rich windows. Each window is repainted in place with opaque
+    // pool shapes (wgRunWindow), which keeps fine features crisp instead of
+    // averaging them away in the global pass.
+    //
+    // Window choice, portrait heuristic: the skin mask is morphologically
+    // closed with a small disk; the holes left inside the skin blob are eyes,
+    // mouth and nostrils. The strongest same-row pair of similar holes is read
+    // as the two eyes, giving a midpoint and inter-pupil distance from which
+    // the face, both eye windows and a mouth window (dark-stroke centroid
+    // below the eyes) are placed. Whatever budget remains goes to the most
+    // detail-dense clear areas of the current residual (hands, hair, etc.).
+    //
+    // Images without a confident eye pair use the generic residual-saliency
+    // picker for the whole detail budget instead (no assumptions about faces).
+    if (!gray && opts.detail !== false && shapes.length < nShapes) {
+      const tWin0 = Date.now();
+      const wf = opts.winFrac === undefined ? 0.075 : +opts.winFrac;
+      const win = Math.max(16, Math.min(Math.min(W, H), Math.round(maxSide * wf)));
+      const capf = opts.winCap === undefined ? 0.42 : +opts.winCap;
+      const wconsts = {
+        capA: win * capf, capB: win * capf, capFrac: capf, clip: false,
+        K: opts.winK === undefined ? 12 : (opts.winK | 0),
+        RAND_N: opts.winRand === undefined ? 140 : (opts.winRand | 0),
+        minGain: opts.winMinGain === undefined ? 250 : +opts.winMinGain,
+        polishTop: opts.winPolishTop === undefined ? 8 : (opts.winPolishTop | 0),
+        prof: opts._prof || null,
+      };
+
+      // skin likelihood (YCbCr box), luminance, gradient magnitude
+      const skin = new Uint8Array(n), Lm = new Float32Array(n);
+      let skinCount = 0;
+      for (let i = 0; i < n; i++) {
+        const r = Tr[i], g2 = Tg[i], b = Tb[i];
+        const Y = 0.299 * r + 0.587 * g2 + 0.114 * b;
+        Lm[i] = Y;
+        const Cb = 128 - 0.168736 * r - 0.331264 * g2 + 0.5 * b;
+        const Cr = 128 + 0.5 * r - 0.418688 * g2 - 0.081312 * b;
+        if (Cb >= 78 && Cb <= 126 && Cr >= 133 && Cr <= 172 && Y > 50) { skin[i] = 1; skinCount++; }
+      }
+
+      // ---- eye-pair detection on the closed skin mask ------------------------
+      // Works on a fixed 386-px-wide area-averaged copy of the image so the
+      // morphology radius (6 work px) and hole-size limits mean the same thing
+      // at every detail grid setting. The skin mask is morphologically closed;
+      // holes left inside skin are eyes, nostrils, mouth corners. Small
+      // neighbouring holes are merged (gap <= 1 work px), eye-sized holes are
+      // paired by size / spacing / height, and the winning pair is mapped back
+      // to grid coordinates.
+      function detectEyes() {
+        if (skinCount / n < 0.03 || skinCount / n > 0.6) return null;
+        const WD = 386, HD = Math.max(8, Math.round(H * WD / W)), mw = WD * HD;
+        const kx = W / WD, ky = H / HD;
+        const m = new Uint8Array(mw);
+        let skW = 0;
+        for (let y = 0; y < HD; y++) {
+          const wy0 = y * ky, wy1 = wy0 + ky;
+          const iy0 = Math.floor(wy0), iy1 = Math.min(H, Math.ceil(wy1));
+          for (let x = 0; x < WD; x++) {
+            const wx0 = x * kx, wx1 = wx0 + kx;
+            const ix0 = Math.floor(wx0), ix1 = Math.min(W, Math.ceil(wx1));
+            let sr = 0, sg = 0, sb = 0, sw = 0;
+            for (let sy = iy0; sy < iy1; sy++) {
+              const hy = Math.min(wy1, sy + 1) - Math.max(wy0, sy);
+              if (hy <= 0) continue;
+              for (let sx = ix0; sx < ix1; sx++) {
+                const hx = Math.min(wx1, sx + 1) - Math.max(wx0, sx);
+                if (hx <= 0) continue;
+                const ww = hx * hy, si = sy * W + sx;
+                sr += Tr[si] * ww; sg += Tg[si] * ww; sb += Tb[si] * ww; sw += ww;
+              }
+            }
+            if (sw > 0) {
+              const r = sr / sw, g2 = sg / sw, b = sb / sw;
+              const Y = 0.299 * r + 0.587 * g2 + 0.114 * b;
+              const Cb = 128 - 0.168736 * r - 0.331264 * g2 + 0.5 * b;
+              const Cr = 128 + 0.5 * r - 0.418688 * g2 - 0.081312 * b;
+              if (Cb >= 78 && Cb <= 126 && Cr >= 133 && Cr <= 172 && Y > 50) { m[y * WD + x] = 1; skW++; }
+            }
+          }
+        }
+        const fracW = skW / mw;
+        if (fracW < 0.03 || fracW > 0.6) return null;
+        const r = 6, ox = [], oy = [];
+        for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++)
+          if (dx * dx + dy * dy <= r * r + 0.5) { ox.push(dx); oy.push(dy); }
+        const dil = new Uint8Array(mw), closed = new Uint8Array(mw), lab = new Int32Array(mw);
+        const stack = new Int32Array(mw);
+        dil.set(m);
+        for (let k = 0; k < ox.length; k++) {
+          const dx = ox[k], dy = oy[k];
+          const sy0 = Math.max(0, -dy), sy1 = Math.min(HD, HD - dy);
+          for (let y = sy0; y < sy1; y++) {
+            const ro = y * WD, so = (y + dy) * WD + dx;
+            for (let x = Math.max(0, -dx), x1 = Math.min(WD, WD - dx); x < x1; x++)
+              if (m[so + x]) dil[ro + x] = 1;
+          }
+        }
+        closed.fill(1);
+        for (let k = 0; k < ox.length; k++) {
+          const dx = ox[k], dy = oy[k];
+          for (let y = 0; y < HD; y++) {
+            const yy = y + dy, ro = y * WD;
+            if (yy < 0 || yy >= HD) { closed.fill(0, ro, ro + WD); continue; }
+            const so = yy * WD + dx;
+            for (let x = 0; x < WD; x++) {
+              const xx = x + dx;
+              if (xx < 0 || xx >= WD || !dil[so + x]) closed[ro + x] = 0;
+            }
+          }
+        }
+        // holes = closed & ~skin; label 4-connected components
+        const minRaw = Math.max(6, Math.round(0.00012 * mw));
+        const raw = [];
+        for (let p = 0; p < mw; p++) {
+          if (!closed[p] || m[p] || lab[p]) continue;
+          let top = 0, cnt = 0, x0 = WD, x1 = -1, y0 = HD, y1 = -1, sx = 0, sy = 0;
+          lab[p] = 1; stack[top++] = p;
+          while (top > 0) {
+            const q = stack[--top];
+            const qx = q % WD, qy = (q - qx) / WD;
+            cnt++; sx += qx; sy += qy;
+            if (qx < x0) x0 = qx; if (qx > x1) x1 = qx;
+            if (qy < y0) y0 = qy; if (qy > y1) y1 = qy;
+            if (qx > 0 && closed[q - 1] && !m[q - 1] && !lab[q - 1]) { lab[q - 1] = 1; stack[top++] = q - 1; }
+            if (qx < WD - 1 && closed[q + 1] && !m[q + 1] && !lab[q + 1]) { lab[q + 1] = 1; stack[top++] = q + 1; }
+            if (qy > 0 && closed[q - WD] && !m[q - WD] && !lab[q - WD]) { lab[q - WD] = 1; stack[top++] = q - WD; }
+            if (qy < HD - 1 && closed[q + WD] && !m[q + WD] && !lab[q + WD]) { lab[q + WD] = 1; stack[top++] = q + WD; }
+          }
+          if (cnt >= minRaw) raw.push({ area: cnt, sx, sy, x0, y0, x1, y1 });
+        }
+        if (raw.length < 2) return null;
+        // merge raw holes whose bounding boxes are within 1 px
+        const par = raw.map((_, i) => i);
+        const find = (a) => { while (par[a] !== a) { par[a] = par[par[a]]; a = par[a]; } return a; };
+        for (let i = 0; i < raw.length; i++) for (let j = i + 1; j < raw.length; j++) {
+          const A = raw[i], B = raw[j];
+          const gx = Math.max(B.x0 - A.x1 - 1, A.x0 - B.x1 - 1, 0);
+          const gy = Math.max(B.y0 - A.y1 - 1, A.y0 - B.y1 - 1, 0);
+          if (gx <= 1 && gy <= 1) par[find(i)] = find(j);
+        }
+        const grp = new Map();
+        for (let i = 0; i < raw.length; i++) {
+          const g = find(i);
+          if (!grp.has(g)) grp.set(g, []);
+          grp.get(g).push(raw[i]);
+        }
+        // eye-sized holes only
+        const cands = [];
+        grp.forEach((list) => {
+          let area = 0, sx = 0, sy = 0, x0 = WD, x1 = -1, y0 = HD, y1 = -1;
+          for (const t of list) {
+            area += t.area; sx += t.sx; sy += t.sy;
+            if (t.x0 < x0) x0 = t.x0; if (t.x1 > x1) x1 = t.x1;
+            if (t.y0 < y0) y0 = t.y0; if (t.y1 > y1) y1 = t.y1;
+          }
+          const w = x1 - x0 + 1, h = y1 - y0 + 1;
+          if (area < 0.00040 * mw || area > 0.0030 * mw) return;
+          if (w > 0.11 * WD || h > 0.056 * HD) return;
+          if (w / h < 0.9 || w / h > 3.2) return;
+          cands.push({ area, cx: sx / area + 0.5, cy: sy / area + 0.5, w, h });
+        });
+        if (cands.length < 2) return null;
+        let best = null, bs = 0;
+        for (const A of cands) for (const B of cands) {
+          if (A === B || B.cx <= A.cx) continue;
+          const avgW = (A.w + B.w) / 2, avgH = (A.h + B.h) / 2, gap = B.cx - A.cx;
+          if (gap < 1.0 * avgW || gap > 2.2 * avgW) continue;
+          if (Math.abs(A.cy - B.cy) > 0.35 * avgH + 2) continue;
+          const r2 = A.area > B.area ? A.area / B.area : B.area / A.area;
+          if (r2 > 2.3) continue;
+          const asp = avgW / avgH;
+          if (asp < 1.15 || asp > 3.2) continue;
+          if (B.cy > 0.62 * HD) continue;
+          const sc = A.area + B.area;
+          if (sc > bs) { bs = sc; best = [A, B]; }
+        }
+        if (!best || bs < 0.0008 * mw) return null;
+        return best.map((c) => ({ area: c.area, cx: c.cx * kx, cy: c.cy * ky, w: c.w * kx, h: c.h * ky }));
+      }
+
+      // ---- residual score map for generic window picking ---------------------
+      // luminance gradient
+      const gmag = new Float32Array(n);
+      for (let y = 0; y < H; y++) {
+        const ym = y > 0 ? y - 1 : 0, yp = y < H - 1 ? y + 1 : H - 1;
+        for (let x = 0; x < W; x++) {
+          const xm = x > 0 ? x - 1 : 0, xp = x < W - 1 ? x + 1 : W - 1;
+          const i = y * W + x;
+          const gx = (Lm[y * W + xp] - Lm[y * W + xm]) * 0.5;
+          const gy = (Lm[yp * W + x] - Lm[ym * W + x]) * 0.5;
+          gmag[i] = Math.sqrt(gx * gx + gy * gy);
+        }
+      }
+      const gsRaw = boxBlur2(gmag, W, H, 1), gs = new Float32Array(n);
+      for (let i = 0; i < n; i++) gs[i] = gsRaw[i] / 81;
+      const pcx = opts.winPrCx === undefined ? 0.5 : +opts.winPrCx;
+      const pcy = opts.winPrCy === undefined ? 0.30 : +opts.winPrCy;
+      const psx = opts.winPrSx === undefined ? 0.30 : +opts.winPrSx;
+      const psy = opts.winPrSy === undefined ? 0.30 : +opts.winPrSy;
+      const pbase = opts.winPrBase === undefined ? 0.55 : +opts.winPrBase;
+      const prior = new Float32Array(n);
+      {
+        const isx = 1 / (2 * psx * psx), isy = 1 / (2 * psy * psy);
+        for (let y = 0; y < H; y++) {
+          const dy = (y + 0.5) / H - pcy, ey = Math.exp(-dy * dy * isy);
+          for (let x = 0; x < W; x++) {
+            const dx = (x + 0.5) / W - pcx;
+            prior[y * W + x] = pbase + (1 - pbase) * Math.exp(-dx * dx * isx) * ey;
+          }
+        }
+      }
+      const SW = W + 1, SATN = SW * (H + 1);
+      const satR = new Float64Array(SATN), satD = new Float64Array(SATN), satS = new Float64Array(SATN), satP = new Float64Array(SATN);
+      let gWin = win;
+      let gw = 1, gh = 1, sc = new Float32Array(1), supp = new Uint8Array(1), curInfo = null;
+      function buildScores() {
+        gw = Math.max(1, W - gWin + 1); gh = Math.max(1, H - gWin + 1);
+        if (sc.length !== gw * gh) { sc = new Float32Array(gw * gh); supp = new Uint8Array(gw * gh); }
+        const winArea = gWin * gWin;
+        satR.fill(0); satD.fill(0); satS.fill(0); satP.fill(0);
+        for (let y = 0; y < H; y++) {
+          let rr = 0, rd = 0, rs = 0, rp = 0;
+          const ro = (y + 1) * SW, po = y * SW;
+          for (let x = 0; x < W; x++) {
+            const i = y * W + x;
+            const dr = Tr[i] - Cr[i], dg = Tg[i] - Cg[i], db = Tb[i] - Cb[i];
+            rr += (dr * dr + dg * dg + db * db) * gs[i];
+            rd += gs[i] * gs[i];
+            rs += skin[i];
+            rp += prior[i];
+            satR[ro + x + 1] = satR[po + x + 1] + rr;
+            satD[ro + x + 1] = satD[po + x + 1] + rd;
+            satS[ro + x + 1] = satS[po + x + 1] + rs;
+            satP[ro + x + 1] = satP[po + x + 1] + rp;
+          }
+        }
+        let mx = -1, bx = 0, by = 0, bR = 0, bD = 0, bS = 0, bP = 0;
+        for (let y0 = 0; y0 < gh; y0++) {
+          const rt = y0 * SW, rb = (y0 + gWin) * SW;
+          for (let x0 = 0; x0 < gw; x0++) {
+            const x1 = x0 + gWin;
+            const vR = (satR[rb + x1] - satR[rt + x1] - satR[rb + x0] + satR[rt + x0]) / winArea;
+            const vD = (satD[rb + x1] - satD[rt + x1] - satD[rb + x0] + satD[rt + x0]) / winArea;
+            const vS = (satS[rb + x1] - satS[rt + x1] - satS[rb + x0] + satS[rt + x0]) / winArea;
+            const vP = (satP[rb + x1] - satP[rt + x1] - satP[rb + x0] + satP[rt + x0]) / winArea;
+            const s = vR * vD * (0.1 + vS) * vP;
+            sc[y0 * gw + x0] = s;
+            if (s > mx) { mx = s; bx = x0; by = y0; bR = vR; bD = vD; bS = vS; bP = vP; }
+          }
+        }
+        curInfo = { x0: bx, y0: by, s: mx, r: bR, d: bD, sk: bS, pr: bP };
+        return curInfo;
+      }
+
+      const budget = nShapes - shapes.length;
+      const minQ = opts.winMin === undefined ? 5 : (opts.winMin | 0);
+      const maxShare = opts.winShare === undefined ? 0.34 : +opts.winShare;
+      const firstFrac = opts.winFirstFrac === undefined ? 0.47 : +opts.winFirstFrac;
+      const NMS = opts.winNms === undefined ? Math.max(4, Math.round(win * 0.48)) : +opts.winNms;
+      const doneWins = [];
+      function runWin(x0, y0, w, h, q, tag) {
+        const got = wgRunWindow(shapes, Tr, Tg, Tb, Cr, Cg, Cb, W, H, x0, y0, x0 + w, y0 + h, q, rng, wconsts);
+        if (opts._dbg) console.error("DBG win " + tag + " (" + x0 + "," + y0 + ") " + w + "x" + h + " q " + q + " got " + got.length);
+        if (got.length) doneWins.push([x0, y0, x0 + w, y0 + h]);
+        return got;
+      }
+      let left = budget, nWin = 0;
+
+      if (opts.forceWins) {
+        for (const fw of opts.forceWins) {
+          const q = Math.min(fw[2], nShapes - shapes.length);
+          if (q <= 0) break;
+          const gotArr = runWin(fw[0], fw[1], fw[3], fw[4], q, "force");
+          for (let gi = 0; gi < gotArr.length; gi++) yield gotArr[gi];
+        }
+        left = 0;
+      } else {
+        const pair = opts.noFace ? null : detectEyes();
+        if (opts._dbg) console.error("DBG pair " + (pair ? "(" + pair[0].cx.toFixed(1) + "," + pair[0].cy.toFixed(1) + " " + pair[0].w + "x" + pair[0].h + " a" + pair[0].area + ") (" + pair[1].cx.toFixed(1) + "," + pair[1].cy.toFixed(1) + " " + pair[1].w + "x" + pair[1].h + " a" + pair[1].area + ")" : "none") + " bud " + budget);
+        if (pair && budget >= 12) {
+          const A = pair[0], B = pair[1], ipd = B.cx - A.cx, ey = (A.cy + B.cy) / 2;
+          const qd = opts.faceQuota || { face: 0.20, eyeL: 0.25, eyeR: 0.25, mouth: 0.164 };
+          const winW = Math.round(1.1 * ipd), winH = Math.round(0.72 * ipd);
+          const F = [A.cx - 0.72 * ipd, ey - 0.41 * ipd, Math.round(2.12 * ipd), Math.round(1.52 * ipd)];
+          const EL = [A.cx - 0.55 * ipd, ey - 0.26 * ipd, winW, winH];
+          const ER = [B.cx - 0.52 * ipd, ey - 0.31 * ipd, winW, winH];
+          // mouth: dark-stroke centroid in the box below the eyes
+          const mx0 = Math.max(0, Math.floor(A.cx + 0.02 * ipd)), mx1 = Math.min(W, Math.ceil(A.cx + 0.88 * ipd));
+          const my0 = Math.max(0, Math.floor(ey + 0.62 * ipd)), my1 = Math.min(H, Math.ceil(ey + 1.02 * ipd));
+          let mcx = A.cx + 0.45 * ipd, mcy = ey + 0.82 * ipd, mOK = false;
+          if (mx1 > mx0 + 2 && my1 > my0 + 2) {
+            const hist = new Int32Array(256); let nh = 0;
+            for (let y = my0; y < my1; y++) for (let x = mx0; x < mx1; x++) {
+              const i = y * W + x;
+              if (skin[i] && Lm[i] > 180) { hist[Math.min(255, Lm[i] | 0)]++; nh++; }
+            }
+            if (nh > 20) {
+              let acc = 0, yref = 220;
+              for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= nh * 0.2) { yref = v; break; } }
+              let sw = 0, sx = 0, sy = 0;
+              for (let y = my0; y < my1; y++) for (let x = mx0; x < mx1; x++) {
+                const i = y * W + x;
+                if (!skin[i]) continue;
+                let wgt = yref - 55 - Lm[i];
+                if (wgt <= 0) continue; if (wgt > 100) wgt = 100;
+                sw += wgt; sx += wgt * (x + 0.5); sy += wgt * (y + 0.5);
+              }
+              if (sw > 0) { mcx = sx / sw; mcy = sy / sw; mOK = true; }
+            }
+          }
+          const MW = Math.round(1.2 * ipd), MH = Math.round(0.58 * ipd);
+          const M = [mcx - 0.74 * ipd, mcy - 0.34 * ipd, MW, MH];
+          const clampWin = (w) => [Math.max(0, Math.min(W - w[2], Math.round(w[0]))), Math.max(0, Math.min(H - w[3], Math.round(w[1]))), w[2], w[3]];
+          const wins = [["face", F, qd.face], ["eyeL", EL, qd.eyeL], ["eyeR", ER, qd.eyeR], ["mouth", M, qd.mouth]];
+          if (opts._dbg) console.error("DBG mouthC (" + mcx.toFixed(1) + "," + mcy.toFixed(1) + ") ok " + mOK);
+          for (const [tag, w0, frac] of wins) {
+            const q = Math.max(1, Math.round(budget * frac));
+            if (q <= 0 || left <= 0) continue;
+            const qq = Math.min(q, left, nShapes - shapes.length);
+            const w = clampWin(w0);
+            const got = runWin(w[0], w[1], w[2], w[3], qq, tag);
+            if (opts._dbg) console.error("DBG  rect (" + w[0] + "," + w[1] + ") " + w[2] + "x" + w[3] + " q " + qq);
+            for (let gi = 0; gi < got.length; gi++) yield got[gi];
+            left -= got.length; nWin++;
+          }
+          // extra detail-dense clear areas with the generic picker
+          const gminQ = opts.winExtraMin === undefined ? 3 : (opts.winExtraMin | 0);
+          if (left > 0) {
+            while (left > 0 && nShapes - shapes.length > 0) {
+              buildScores();
+              supp.fill(0);
+              // ignore candidate cells that overlap a window already painted
+              for (const dw of doneWins) {
+                const ex0 = dw[0] - gWin * 0.45, ey0 = dw[1] - gWin * 0.45, ex1 = dw[2] + gWin * 0.45, ey1 = dw[3] + gWin * 0.45;
+                const xa = Math.max(0, Math.floor(ex0 - gWin) + 1), xb = Math.min(gw - 1, Math.ceil(ex1) - 1);
+                const ya = Math.max(0, Math.floor(ey0 - gWin) + 1), yb = Math.min(gh - 1, Math.ceil(ey1) - 1);
+                for (let y = ya; y <= yb; y++) for (let x = xa; x <= xb; x++) supp[y * gw + x] = 1;
+              }
+              let x0 = -1, y0 = -1, bv = 0;
+              for (let i = 0; i < gw * gh; i++) if (!supp[i] && sc[i] > bv) { bv = sc[i]; x0 = i % gw; y0 = (i / gw) | 0; }
+              if (x0 < 0) break;
+              let q = Math.max(gminQ, Math.min(left, Math.round(left * 0.5)));
+              q = Math.min(q, nShapes - shapes.length);
+              if (q <= 0) break;
+              const gotArr = runWin(x0, y0, gWin, gWin, q, "extra" + nWin);
+              if (gotArr.length === 0) break;
+              for (let gi = 0; gi < gotArr.length; gi++) yield gotArr[gi];
+              left -= gotArr.length; nWin++;
+            }
+          }
+        } else {
+          // ---- generic residual-saliency picker ---------------------------------
+          const gminQ = minQ;
+          const capQ = Math.max(gminQ, Math.round(budget * maxShare));
+          while (left >= gminQ) {
+            buildScores();
+            let x0 = -1, y0 = -1, bv = 0;
+            for (let i = 0; i < gw * gh; i++) if (!supp[i] && sc[i] > bv) { bv = sc[i]; x0 = i % gw; y0 = (i / gw) | 0; }
+            if (x0 < 0) break;
+            const info = curInfo;
+            let q = Math.round(left * firstFrac);
+            q = Math.max(gminQ, Math.min(capQ, q));
+            if (left <= capQ + gminQ) q = left;
+            q = Math.min(q, nShapes - shapes.length);
+            if (q <= 0) break;
+            const gotArr = runWin(x0, y0, gWin, gWin, q, "gen" + nWin);
+            if (opts._dbg) console.error("DBG  cur(" + info.x0 + "," + info.y0 + ") sk" + info.sk.toFixed(2) + " sc" + (info.s / 1e6).toFixed(1) + " left " + (left - gotArr.length));
+            if (gotArr.length === 0) break;
+            for (let gi = 0; gi < gotArr.length; gi++) yield gotArr[gi];
+            left -= gotArr.length; nWin++;
+            for (let y = Math.max(0, y0 - NMS); y <= Math.min(gh - 1, y0 + NMS); y++)
+              for (let x = Math.max(0, x0 - NMS); x <= Math.min(gw - 1, x0 + NMS); x++) supp[y * gw + x] = 1;
+          }
+        }
+      }
+      if (opts._dbg) console.error("DBG detail ms " + (Date.now() - tWin0) + " used " + (budget - left) + "/" + budget);
+      if (opts._prof) console.error("DBG prof " + JSON.stringify(opts._prof));
     }
   }
 
